@@ -1,0 +1,19 @@
+# Tajne klucze podpisu APK — NIGDY nie wrzucaj na GitHub!
+*.jks
+*.keystore
+
+# Pliki budowania Gradle i Android
+.gradle/
+build/
+app/build/
+captures/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Lokalne pliki Android Studio i macOS
+.idea/
+local.properties
+*.iml
+.DS_Store

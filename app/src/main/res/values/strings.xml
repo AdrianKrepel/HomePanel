@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">HomePanel</string>
+    <string name="notification_channel_name">HomePanel — Usługa ciągła</string>
+    <string name="notification_channel_desc">Utrzymuje połączenie z Home Assistant i monitoruje czujniki obecności</string>
+    <string name="notification_title">HomePanel działa</string>
+    <string name="notification_text">Połączenie z Home Assistant i czujniki są aktywne</string>
+</resources>
