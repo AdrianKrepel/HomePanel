@@ -68,6 +68,7 @@ import pl.homepanel.app.data.HaAuthMode
 import pl.homepanel.app.data.HaDomain
 import pl.homepanel.app.data.HaEntity
 import pl.homepanel.app.data.SensorStatus
+import pl.homepanel.app.data.TabletHealth
 import pl.homepanel.app.remote.RemoteWebServer
 import pl.homepanel.app.updater.UpdateState
 import pl.homepanel.app.ui.components.GlassCard
@@ -78,6 +79,7 @@ import java.util.Locale
 fun MoreSettingsScreen(
     settings: AppSettings,
     allEntities: Map<String, HaEntity>,
+    tabletHealth: TabletHealth,
     connectionStatus: ConnectionStatus,
     connectionError: String?,
     sensorStatus: SensorStatus,
@@ -99,13 +101,16 @@ fun MoreSettingsScreen(
     var haUrl by remember(settings.haUrl) { mutableStateOf(settings.haUrl) }
     var haAuthMode by remember(settings.haAuthMode) { mutableStateOf(settings.haAuthMode) }
     var haUsername by remember(settings.haUsername) { mutableStateOf(settings.haUsername) }
-    var haPassword by remember(settings.haPassword) { mutableStateOf(settings.haPassword) }
+    var haPassword by remember { mutableStateOf("") } // nigdy nie zapisywane w pamięci trwałej!
     var haToken by remember(settings.haToken) { mutableStateOf(settings.haToken) }
     var demoMode by remember(settings.demoMode) { mutableStateOf(settings.demoMode) }
     var testResultText by remember { mutableStateOf<String?>(null) }
     var showEntitySelector by remember { mutableStateOf(false) }
 
     var alarmPin by remember(settings.alarmPin) { mutableStateOf(settings.alarmPin) }
+    var adminPin by remember(settings.adminPin) { mutableStateOf(settings.adminPin) }
+    var alarmBeep by remember(settings.alarmBeepEnabled) { mutableStateOf(settings.alarmBeepEnabled) }
+    var confirmNight by remember(settings.confirmNightMode) { mutableStateOf(settings.confirmNightMode) }
     var alarmDelay by remember(settings.alarmExitDelaySeconds) {
         mutableStateOf(settings.alarmExitDelaySeconds.toString())
     }
@@ -139,6 +144,18 @@ fun MoreSettingsScreen(
     }
     var indoorTempEntity by remember(settings.indoorTempEntityId) {
         mutableStateOf(settings.indoorTempEntityId)
+    }
+    var featuredCamera by remember(settings.featuredCameraEntityId) {
+        mutableStateOf(settings.featuredCameraEntityId)
+    }
+    var doorbellEntity by remember(settings.doorbellEntityId) {
+        mutableStateOf(settings.doorbellEntityId)
+    }
+    var publishBattery by remember(settings.publishBatteryToHa) {
+        mutableStateOf(settings.publishBatteryToHa)
+    }
+    var nightClockMode by remember(settings.nightClockModeEnabled) {
+        mutableStateOf(settings.nightClockModeEnabled)
     }
 
     var wakeProx by remember(settings.wakeWithProximity) { mutableStateOf(settings.wakeWithProximity) }
@@ -185,11 +202,13 @@ fun MoreSettingsScreen(
                 haUrl = haUrl.trim(),
                 haAuthMode = haAuthMode,
                 haUsername = haUsername.trim(),
-                haPassword = haPassword,
                 haToken = haToken.trim(),
                 demoMode = demoMode,
                 alarmPin = alarmPin.ifBlank { "1234" },
+                adminPin = adminPin.ifBlank { "1234" },
                 alarmExitDelaySeconds = alarmDelay.toIntOrNull()?.coerceIn(0, 120) ?: 10,
+                alarmBeepEnabled = alarmBeep,
+                confirmNightMode = confirmNight,
                 alarmAwayTemperature = awayTemp.replace(',', '.').toDoubleOrNull() ?: 18.0,
                 alarmNightTemperature = nightTemp.replace(',', '.').toDoubleOrNull() ?: 19.5,
                 alarmTurnOffAllLights = alarmOffLights,
@@ -202,12 +221,16 @@ fun MoreSettingsScreen(
                 featuredSceneEntityId = featuredScene.trim(),
                 featuredWeatherEntityId = featuredWeather.trim(),
                 indoorTempEntityId = indoorTempEntity.trim(),
+                featuredCameraEntityId = featuredCamera.trim(),
+                doorbellEntityId = doorbellEntity.trim(),
+                publishBatteryToHa = publishBattery,
                 wakeWithProximity = wakeProx,
                 wakeWithLightSensor = wakeLight,
                 wakeWithCameraMotion = wakeCamera,
                 wakeWithAccelerometer = wakeAccel,
                 cameraSensitivity = camSens,
                 screensaverTimeoutSeconds = screensaverSec.toInt(),
+                nightClockModeEnabled = nightClockMode,
                 activeBrightness = activeBrightness,
                 dimmedBrightness = dimmedBrightness,
                 kioskImmersiveMode = kioskImmersive,
@@ -424,23 +447,42 @@ fun MoreSettingsScreen(
                     }
                 }
 
-                SettingsSection(title = "Funkcja Alarmu i temperatury", icon = Icons.Outlined.Shield) {
+                SettingsSection(title = "Funkcja Alarmu, PIN-y i bezpieczeństwo", icon = Icons.Outlined.Shield) {
+                    if (alarmPin == "1234" || adminPin == "1234") {
+                        Text(
+                            "⚠ Zalecane: zmień domyślny PIN 1234 na własny!",
+                            color = PanelColors.Danger,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         OutlinedTextField(
                             value = alarmPin,
-                            onValueChange = { alarmPin = it.filter { c -> c.isDigit() }.take(6) },
-                            label = { Text("Kod PIN") },
+                            onValueChange = { alarmPin = it.filter { c -> c.isDigit() }.take(8) },
+                            label = { Text("PIN alarmu") },
+                            visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )
                         OutlinedTextField(
-                            value = alarmDelay,
-                            onValueChange = { alarmDelay = it.filter { c -> c.isDigit() } },
-                            label = { Text("Opóźnienie wyjścia (s)") },
+                            value = adminPin,
+                            onValueChange = { adminPin = it.filter { c -> c.isDigit() }.take(8) },
+                            label = { Text("PIN administratora (Więcej / WWW)") },
+                            visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )
                     }
+                    OutlinedTextField(
+                        value = alarmDelay,
+                        onValueChange = { alarmDelay = it.filter { c -> c.isDigit() } },
+                        label = { Text("Opóźnienie wyjścia (s)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    ToggleRow("Dźwięk odliczania wyjścia (beep)", alarmBeep) { alarmBeep = it }
+                    ToggleRow("Potwierdzenie przed włączeniem trybu Noc", confirmNight) { confirmNight = it }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         OutlinedTextField(
                             value = awayTemp,
@@ -521,6 +563,20 @@ fun MoreSettingsScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    OutlinedTextField(
+                        value = featuredCamera,
+                        onValueChange = { featuredCamera = it },
+                        label = { Text("Kamera przy wejściu (camera.*)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = doorbellEntity,
+                        onValueChange = { doorbellEntity = it },
+                        label = { Text("Czujnik dzwonka (auto-podgląd kamery)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
             }
 
@@ -557,11 +613,17 @@ fun MoreSettingsScreen(
                         enabled = sensorStatus.hasLightSensor
                     ) { wakeLight = it }
 
-                    ToggleRow(
-                        "Wybudzaj dotknięciem obudowy (akcelerometr)",
-                        wakeAccel,
-                        enabled = sensorStatus.hasAccelerometer
-                    ) { wakeAccel = it }
+                    ToggleRow("Wybudzaj dotknięciem obudowy (akcelerometr)", wakeAccel, enabled = sensorStatus.hasAccelerometer) { wakeAccel = it }
+                    ToggleRow("Nocny przygaszony zegar bursztynowy (22:00–06:00)", nightClockMode) { nightClockMode = it }
+                    ToggleRow("Wysyłaj baterię i temp. tabletu do HA (co 5 min)", publishBattery) { publishBattery = it }
+                    Text(
+                        "Zdrowie tabletu: Bateria ${tabletHealth.batteryPercent}% " +
+                            "${if (tabletHealth.isCharging) "(ładowanie)" else ""} • " +
+                            "${String.format(Locale.US, "%.1f", tabletHealth.temperatureCelsius)}°C • " +
+                            "Wi-Fi: ${tabletHealth.wifiSsid}${tabletHealth.wifiRssiDbm?.let { " ($it dBm)" } ?: ""}",
+                        color = PanelColors.Info,
+                        fontSize = 11.sp
+                    )
 
                     ToggleRow(
                         "Wybudzaj ruchem przed przednią kamerą",

@@ -47,7 +47,7 @@ jobs:
           echo "name=${NAME}" >> "$GITHUB_OUTPUT"
           echo "code=${CODE}" >> "$GITHUB_OUTPUT"
 
-      - name: Decode release keystore (optional)
+      - name: Decode and validate release keystore
         id: ks
         env:
           KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
@@ -55,11 +55,15 @@ jobs:
           if [ -n "$KEYSTORE_B64" ]; then
             echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
             echo "path=$RUNNER_TEMP/release.jks" >> "$GITHUB_OUTPUT"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "::error::Brak sekretu RELEASE_KEYSTORE_BASE64! Release na tagu musi być podpisany stałym kluczem, aby działał Auto-Updater."
+            exit 1
           else
+            echo "::warning::Brak RELEASE_KEYSTORE_BASE64 — build testowy zostanie podpisany tymczasowym kluczem debug."
             echo "path=" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build Release APK
+      - name: Build Release APK (R8 + shrinkResources)
         env:
           VERSION_CODE: ${{ steps.ver.outputs.code }}
           VERSION_NAME: ${{ steps.ver.outputs.name }}
@@ -69,14 +73,18 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: gradle assembleRelease --stacktrace
 
-      - name: Prepare APK and version.json
+      - name: Prepare signed APK and version.json with SHA-256
         run: |
-          cp app/build/outputs/apk/release/app-release.apk "HomePanel-${{ steps.ver.outputs.tag }}.apk"
+          APK_NAME="HomePanel-${{ steps.ver.outputs.tag }}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "${APK_NAME}"
+          SHA256=$(sha256sum "${APK_NAME}" | awk '{print $1}')
+          echo "APK SHA-256: ${SHA256}"
           cat > version.json <<EOF
           {
             "versionCode": ${{ steps.ver.outputs.code }},
             "versionName": "${{ steps.ver.outputs.name }}",
-            "apkUrl": "https://github.com/${{ github.repository }}/releases/download/${{ steps.ver.outputs.tag }}/HomePanel-${{ steps.ver.outputs.tag }}.apk",
+            "apkUrl": "https://github.com/${{ github.repository }}/releases/download/${{ steps.ver.outputs.tag }}/${APK_NAME}",
+            "sha256": "${SHA256}",
             "changelog": "Automatyczne wydanie HomePanel ${{ steps.ver.outputs.tag }}"
           }
           EOF

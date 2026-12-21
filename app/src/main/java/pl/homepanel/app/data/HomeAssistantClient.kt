@@ -24,11 +24,15 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
+import java.time.Instant
 import java.time.LocalDate
 import java.time.OffsetDateTime
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 data class HaAuthTokens(
@@ -60,14 +64,30 @@ class HomeAssistantClient {
 
     private var webSocket: WebSocket? = null
     private var reconnectJob: Job? = null
+    private var flushJob: Job? = null
     private var currentUrl: String = ""
     private var currentToken: String = ""
+    private var currentRefreshToken: String = ""
     private var shouldStayConnected: Boolean = false
+    private val refreshInProgress = AtomicBoolean(false)
+
     private val messageId = AtomicInteger(1)
     private var getStatesRequestId: Int = -1
     private var getForecastRequestId: Int = -1
+    private var areaRegistryRequestId: Int = -1
+    private var deviceRegistryRequestId: Int = -1
+    private var entityRegistryRequestId: Int = -1
     private var forecastEntityId: String = ""
     private var reconnectAttempts = 0
+
+    // Rejestry pokoi (Areas) z Home Assistant
+    private val areaNames = ConcurrentHashMap<String, String>()
+    private val deviceAreas = ConcurrentHashMap<String, String>()
+    private val entityAreas = ConcurrentHashMap<String, String>()
+
+    // Buforowane aktualizacje stanów (batching co 200ms -> brak kopiowania mapy co pojedynczy event!)
+    private val pendingEntityUpdates = ConcurrentHashMap<String, HaEntity>()
+    private val entityLock = Any()
 
     private val _status = MutableStateFlow(ConnectionStatus.DISCONNECTED)
     val status: StateFlow<ConnectionStatus> = _status.asStateFlow()
@@ -84,17 +104,27 @@ class HomeAssistantClient {
     private val _stateChanges = MutableSharedFlow<StateChangeEvent>(extraBufferCapacity = 64)
     val stateChanges: SharedFlow<StateChangeEvent> = _stateChanges.asSharedFlow()
 
-    fun connect(baseUrl: String, token: String) {
+    private val _refreshedTokens = MutableSharedFlow<HaAuthTokens>(extraBufferCapacity = 4)
+    val refreshedTokens: SharedFlow<HaAuthTokens> = _refreshedTokens.asSharedFlow()
+
+    fun connect(baseUrl: String, token: String, refreshToken: String = "") {
         val cleanUrl = baseUrl.trim().trimEnd('/')
         val cleanToken = token.trim()
         if (cleanUrl.isEmpty() || cleanToken.isEmpty()) {
             _status.value = ConnectionStatus.ERROR
-            _lastError.value = "Podaj adres URL Home Assistant oraz Long-Lived Access Token."
+            _lastError.value = "Podaj adres URL Home Assistant oraz token lub zaloguj się."
             return
+        }
+
+        if (cleanUrl.startsWith("http://", ignoreCase = true) && !isPrivateLanUrl(cleanUrl)) {
+            _lastError.value = "Uwaga: połączenie HTTP poza siecią lokalną jest nieszyfrowane — użyj HTTPS."
+        } else {
+            _lastError.value = null
         }
 
         currentUrl = cleanUrl
         currentToken = cleanToken
+        currentRefreshToken = refreshToken.trim()
         shouldStayConnected = true
         reconnectAttempts = 0
         reconnectJob?.cancel()
@@ -104,6 +134,8 @@ class HomeAssistantClient {
     fun disconnect() {
         shouldStayConnected = false
         reconnectJob?.cancel()
+        flushJob?.cancel()
+        pendingEntityUpdates.clear()
         webSocket?.close(1000, "Rozłączono przez użytkownika")
         webSocket = null
         _status.value = ConnectionStatus.DISCONNECTED
@@ -125,7 +157,6 @@ class HomeAssistantClient {
     private fun openWebSocket() {
         webSocket?.cancel()
         _status.value = ConnectionStatus.CONNECTING
-        _lastError.value = null
 
         val wsUrl = buildWebSocketUrl(currentUrl)
         val request = runCatching {
@@ -177,6 +208,40 @@ class HomeAssistantClient {
         }
     }
 
+    private fun attemptTokenRefresh() {
+        if (currentRefreshToken.isBlank()) {
+            shouldStayConnected = false
+            _status.value = ConnectionStatus.ERROR
+            _lastError.value = "Token wygasł (auth_invalid) — zaloguj się ponownie."
+            return
+        }
+        if (!refreshInProgress.compareAndSet(false, true)) return
+
+        scope.launch {
+            try {
+                val res = refreshAccessToken(currentUrl, currentRefreshToken)
+                res.onSuccess { tokens ->
+                    currentToken = tokens.accessToken
+                    if (tokens.refreshToken.isNotBlank()) {
+                        currentRefreshToken = tokens.refreshToken
+                    }
+                    _refreshedTokens.tryEmit(tokens)
+                    _lastError.value = null
+                    Log.i(TAG, "Token Home Assistant został automatycznie odświeżony.")
+                    if (shouldStayConnected) {
+                        openWebSocket()
+                    }
+                }.onFailure { err ->
+                    shouldStayConnected = false
+                    _status.value = ConnectionStatus.ERROR
+                    _lastError.value = "Nie udało się odświeżyć sesji HA: ${err.message}"
+                }
+            } finally {
+                refreshInProgress.set(false)
+            }
+        }
+    }
+
     private fun handleMessage(ws: WebSocket, text: String) {
         val json = runCatching { JSONObject(text) }.getOrNull() ?: return
         when (json.optString("type")) {
@@ -193,14 +258,19 @@ class HomeAssistantClient {
                 _status.value = ConnectionStatus.CONNECTED
                 _lastError.value = null
 
+                // Pobierz rejestry pokoi (Areas) z Home Assistant
+                areaRegistryRequestId = messageId.getAndIncrement()
+                ws.send(JSONObject().put("id", areaRegistryRequestId).put("type", "config/area_registry/list").toString())
+
+                deviceRegistryRequestId = messageId.getAndIncrement()
+                ws.send(JSONObject().put("id", deviceRegistryRequestId).put("type", "config/device_registry/list").toString())
+
+                entityRegistryRequestId = messageId.getAndIncrement()
+                ws.send(JSONObject().put("id", entityRegistryRequestId).put("type", "config/entity_registry/list").toString())
+
                 // Pobierz aktualny stan wszystkich encji
                 getStatesRequestId = messageId.getAndIncrement()
-                ws.send(
-                    JSONObject().apply {
-                        put("id", getStatesRequestId)
-                        put("type", "get_states")
-                    }.toString()
-                )
+                ws.send(JSONObject().put("id", getStatesRequestId).put("type", "get_states").toString())
 
                 // Subskrybuj zmiany stanów w czasie rzeczywistym
                 ws.send(
@@ -213,34 +283,76 @@ class HomeAssistantClient {
             }
 
             "auth_invalid" -> {
-                shouldStayConnected = false
-                _status.value = ConnectionStatus.ERROR
-                _lastError.value = "Nieprawidłowy token Home Assistant (auth_invalid)."
                 ws.close(1000, "auth_invalid")
+                attemptTokenRefresh()
             }
 
             "result" -> {
                 val id = json.optInt("id", -1)
-                if (id == getStatesRequestId && json.optBoolean("success", false)) {
-                    val result = json.optJSONArray("result") ?: return
-                    val map = LinkedHashMap<String, HaEntity>(result.length())
-                    for (i in 0 until result.length()) {
-                        val obj = result.optJSONObject(i) ?: continue
-                        val entity = parseEntity(obj) ?: continue
-                        map[entity.entityId] = entity
-                    }
-                    _entities.value = map
-                } else if (id == getForecastRequestId && json.optBoolean("success", false)) {
-                    val resultObj = json.optJSONObject("result") ?: return
-                    val responseObj = resultObj.optJSONObject("response") ?: resultObj
-                    val weatherObj = responseObj.optJSONObject(forecastEntityId)
-                        ?: run {
-                            val keys = responseObj.keys()
-                            if (keys.hasNext()) responseObj.optJSONObject(keys.next()) else null
+                if (!json.optBoolean("success", false)) return
+                when (id) {
+                    areaRegistryRequestId -> {
+                        val arr = json.optJSONArray("result") ?: return
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            val aid = o.optString("area_id")
+                            val name = o.optString("name")
+                            if (aid.isNotBlank() && name.isNotBlank()) areaNames[aid] = name
                         }
-                    val forecastArr = weatherObj?.optJSONArray("forecast")
-                    if (forecastArr != null && forecastArr.length() > 0) {
-                        _forecasts.value = parseForecastArray(forecastArr)
+                        applyAreasToLoadedEntities()
+                    }
+
+                    deviceRegistryRequestId -> {
+                        val arr = json.optJSONArray("result") ?: return
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            val did = o.optString("id")
+                            val aid = o.optString("area_id")
+                            if (did.isNotBlank() && aid.isNotBlank() && aid != "null") deviceAreas[did] = aid
+                        }
+                    }
+
+                    entityRegistryRequestId -> {
+                        val arr = json.optJSONArray("result") ?: return
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            val eid = o.optString("entity_id")
+                            val directArea = o.optString("area_id").takeIf { it.isNotBlank() && it != "null" }
+                            val devArea = o.optString("device_id").takeIf { it.isNotBlank() && it != "null" }
+                                ?.let { deviceAreas[it] }
+                            val resolved = directArea ?: devArea
+                            if (eid.isNotBlank() && !resolved.isNullOrBlank()) {
+                                entityAreas[eid] = resolved
+                            }
+                        }
+                        applyAreasToLoadedEntities()
+                    }
+
+                    getStatesRequestId -> {
+                        val result = json.optJSONArray("result") ?: return
+                        val map = LinkedHashMap<String, HaEntity>(result.length())
+                        for (i in 0 until result.length()) {
+                            val obj = result.optJSONObject(i) ?: continue
+                            val entity = parseEntity(obj) ?: continue
+                            map[entity.entityId] = entity
+                        }
+                        synchronized(entityLock) {
+                            _entities.value = map
+                        }
+                    }
+
+                    getForecastRequestId -> {
+                        val resultObj = json.optJSONObject("result") ?: return
+                        val responseObj = resultObj.optJSONObject("response") ?: resultObj
+                        val weatherObj = responseObj.optJSONObject(forecastEntityId)
+                            ?: run {
+                                val keys = responseObj.keys()
+                                if (keys.hasNext()) responseObj.optJSONObject(keys.next()) else null
+                            }
+                        val forecastArr = weatherObj?.optJSONArray("forecast")
+                        if (forecastArr != null && forecastArr.length() > 0) {
+                            _forecasts.value = parseForecastArray(forecastArr)
+                        }
                     }
                 }
             }
@@ -254,9 +366,9 @@ class HomeAssistantClient {
                     val newStateObj = data.optJSONObject("new_state") ?: return
                     val parsed = parseEntity(newStateObj) ?: return
 
-                    val updated = _entities.value.toMutableMap()
-                    updated[entityId] = parsed
-                    _entities.value = updated
+                    // Buforujemy zmiany i publikujemy zbiorczo co 200ms (mniejsza liczba rekompozycji!)
+                    pendingEntityUpdates[entityId] = parsed
+                    scheduleBatchFlush()
 
                     _stateChanges.tryEmit(
                         StateChangeEvent(
@@ -267,6 +379,47 @@ class HomeAssistantClient {
                     )
                 }
             }
+        }
+    }
+
+    private fun scheduleBatchFlush() {
+        if (flushJob?.isActive == true) return
+        flushJob = scope.launch(Dispatchers.Default) {
+            delay(200L)
+            if (pendingEntityUpdates.isEmpty()) return@launch
+            val batch = HashMap<String, HaEntity>()
+            val it = pendingEntityUpdates.entries.iterator()
+            while (it.hasNext()) {
+                val entry = it.next()
+                batch[entry.key] = entry.value
+                it.remove()
+            }
+            if (batch.isNotEmpty()) {
+                synchronized(entityLock) {
+                    val next = _entities.value.toMutableMap()
+                    next.putAll(batch)
+                    _entities.value = next
+                }
+            }
+        }
+    }
+
+    private fun applyAreasToLoadedEntities() {
+        if (areaNames.isEmpty() || entityAreas.isEmpty()) return
+        synchronized(entityLock) {
+            val current = _entities.value
+            if (current.isEmpty()) return
+            var changed = false
+            val updated = current.toMutableMap()
+            entityAreas.forEach { (eid, aid) ->
+                val areaLabel = areaNames[aid] ?: return@forEach
+                val e = updated[eid] ?: return@forEach
+                if (e.area != areaLabel) {
+                    updated[eid] = e.copy(area = areaLabel)
+                    changed = true
+                }
+            }
+            if (changed) _entities.value = updated
         }
     }
 
@@ -281,6 +434,11 @@ class HomeAssistantClient {
         val brightness = if (attrs.has("brightness") && !attrs.isNull("brightness")) {
             attrs.optInt("brightness")
         } else null
+        val colorTempK = if (attrs.has("color_temp_kelvin") && !attrs.isNull("color_temp_kelvin")) {
+            attrs.optInt("color_temp_kelvin")
+        } else null
+        val minKelvin = attrs.optInt("min_color_temp_kelvin", 2700).coerceAtLeast(1500)
+        val maxKelvin = attrs.optInt("max_color_temp_kelvin", 6500).coerceAtLeast(minKelvin + 500)
 
         val currentPosition = if (attrs.has("current_position") && !attrs.isNull("current_position")) {
             attrs.optInt("current_position")
@@ -298,6 +456,10 @@ class HomeAssistantClient {
             attrs.optDouble("temperature")
         } else null
 
+        val volumeLevel = if (attrs.has("volume_level") && !attrs.isNull("volume_level")) {
+            attrs.optDouble("volume_level").toFloat().coerceIn(0f, 1f)
+        } else null
+
         val attrMap = LinkedHashMap<String, String>()
         val keys = attrs.keys()
         while (keys.hasNext()) {
@@ -308,17 +470,26 @@ class HomeAssistantClient {
             }
         }
 
+        val registryArea = entityAreas[entityId]?.let { areaNames[it] }.orEmpty()
+        val area = registryArea.ifBlank { attrs.optString("area_name", "") }
+
         return HaEntity(
             entityId = entityId,
             state = state,
             friendlyName = friendlyName,
             domain = HaDomain.fromEntityId(entityId),
             brightness = brightness,
+            colorTempKelvin = colorTempK,
+            minColorTempKelvin = minKelvin,
+            maxColorTempKelvin = maxKelvin,
             currentPosition = currentPosition,
             currentTemperature = currentTemp,
             targetTemperature = targetTemp,
+            volumeLevel = volumeLevel,
+            mediaTitle = attrs.optString("media_title", ""),
+            mediaArtist = attrs.optString("media_artist", ""),
             unitOfMeasurement = attrs.optString("unit_of_measurement", ""),
-            area = attrs.optString("area_name", ""),
+            area = area,
             icon = attrs.optString("icon", "").ifBlank { null },
             lastChanged = obj.optString("last_changed", ""),
             attributes = attrMap
@@ -350,6 +521,7 @@ class HomeAssistantClient {
     }
 
     private fun callServiceRest(domain: String, service: String, body: JSONObject) {
+        if (!SAFE_ID_REGEX.matches(domain) || !SAFE_ID_REGEX.matches(service)) return
         runCatching {
             val url = "${currentUrl.trimEnd('/')}/api/services/$domain/$service"
             val req = Request.Builder()
@@ -357,7 +529,9 @@ class HomeAssistantClient {
                 .addHeader("Authorization", "Bearer $currentToken")
                 .post(body.toString().toRequestBody(JSON_MEDIA))
                 .build()
-            restClient.newCall(req).execute().close()
+            restClient.newCall(req).execute().use { resp ->
+                if (resp.code == 401) attemptTokenRefresh()
+            }
         }.onFailure {
             Log.w(TAG, "REST callService failed: ${it.message}")
         }
@@ -365,7 +539,7 @@ class HomeAssistantClient {
 
     suspend fun testConnection(baseUrl: String, token: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val clean = baseUrl.trim().trimEnd('/')
+            val clean = validateBaseUrl(baseUrl)
             val req = Request.Builder()
                 .url("$clean/api/")
                 .addHeader("Authorization", "Bearer ${token.trim()}")
@@ -382,23 +556,18 @@ class HomeAssistantClient {
         }
     }
 
-    /**
-     * Logowanie loginem i hasłem przez Home Assistant Login Flow API (/auth/login_flow + /auth/token).
-     * Zwraca access_token i refresh_token gotowe do użycia z WebSocket/REST API.
-     */
     suspend fun loginWithCredentials(
         baseUrl: String,
         username: String,
         password: String
     ): Result<HaAuthTokens> = withContext(Dispatchers.IO) {
         runCatching {
-            val clean = baseUrl.trim().trimEnd('/')
-            if (clean.isEmpty() || username.isBlank() || password.isEmpty()) {
+            val clean = validateBaseUrl(baseUrl)
+            if (username.isBlank() || password.isEmpty()) {
                 error("Uzupełnij adres URL, login oraz hasło.")
             }
             val clientId = "$clean/"
 
-            // Krok 1: rozpocznij login flow
             val startBody = JSONObject().apply {
                 put("client_id", clientId)
                 put("handler", JSONArray().put("homeassistant").put(JSONObject.NULL))
@@ -411,11 +580,11 @@ class HomeAssistantClient {
             val flowId = restClient.newCall(startReq).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) error("Nie udało się rozpocząć logowania (HTTP ${resp.code})")
-                val obj = JSONObject(text)
-                obj.optString("flow_id").ifBlank { error("Brak flow_id z Home Assistant") }
+                val id = JSONObject(text).optString("flow_id")
+                if (!SAFE_FLOW_ID_REGEX.matches(id)) error("Nieprawidłowy flow_id z Home Assistant")
+                id
             }
 
-            // Krok 2: wyślij login i hasło
             val credsBody = JSONObject().apply {
                 put("client_id", clientId)
                 put("username", username.trim())
@@ -430,9 +599,7 @@ class HomeAssistantClient {
                 if (!resp.isSuccessful) error("Błąd autoryzacji (HTTP ${resp.code})")
                 val obj = JSONObject(text)
                 when (obj.optString("type")) {
-                    "create_entry" -> obj.optString("result").ifBlank {
-                        error("Brak kodu autoryzacji.")
-                    }
+                    "create_entry" -> obj.optString("result").ifBlank { error("Brak kodu autoryzacji.") }
                     "form" -> {
                         val stepId = obj.optString("step_id")
                         if (stepId.contains("mfa", ignoreCase = true)) {
@@ -445,7 +612,6 @@ class HomeAssistantClient {
                 }
             }
 
-            // Krok 3: wymień kod na access_token + refresh_token
             val tokenForm = FormBody.Builder()
                 .add("grant_type", "authorization_code")
                 .add("code", authCode)
@@ -470,10 +636,112 @@ class HomeAssistantClient {
         }
     }
 
-    /**
-     * Pobiera prognozę dzienną pogody z HA (nowe API weather.get_forecasts z return_response=true),
-     * a w razie starszej wersji HA czyta atrybut `forecast` encji pogody.
-     */
+    suspend fun refreshAccessToken(
+        baseUrl: String,
+        refreshToken: String
+    ): Result<HaAuthTokens> = withContext(Dispatchers.IO) {
+        runCatching {
+            val clean = validateBaseUrl(baseUrl)
+            val form = FormBody.Builder()
+                .add("grant_type", "refresh_token")
+                .add("refresh_token", refreshToken)
+                .add("client_id", "$clean/")
+                .build()
+            val req = Request.Builder()
+                .url("$clean/auth/token")
+                .post(form)
+                .build()
+            restClient.newCall(req).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                val obj = JSONObject(text)
+                val access = obj.optString("access_token").ifBlank { error("Brak access_token") }
+                HaAuthTokens(
+                    accessToken = access,
+                    refreshToken = obj.optString("refresh_token", refreshToken)
+                )
+            }
+        }
+    }
+
+    suspend fun fetchEntityHistory24h(entityId: String): Result<List<HistoryPoint>> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (currentUrl.isBlank() || currentToken.isBlank()) error("Brak połączenia z HA")
+            val startIso = Instant.now().minusSeconds(24 * 3600).toString()
+            val url = "${currentUrl.trimEnd('/')}/api/history/period/$startIso?filter_entity_id=$entityId&minimal_response=true&no_attributes=true"
+            val req = Request.Builder()
+                .url(url)
+                .addHeader("Authorization", "Bearer $currentToken")
+                .get()
+                .build()
+            restClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                val root = JSONArray(resp.body?.string().orEmpty())
+                val series = root.optJSONArray(0) ?: return@use emptyList()
+                val fmt = DateTimeFormatter.ofPattern("HH:mm").withZone(ZoneId.systemDefault())
+                val step = maxOf(1, series.length() / 24)
+                buildList {
+                    var i = 0
+                    while (i < series.length()) {
+                        val pt = series.optJSONObject(i)
+                        val v = pt?.optString("state")?.toDoubleOrNull()
+                        val ts = pt?.optString("last_changed").orEmpty()
+                        if (v != null) {
+                            val label = runCatching { fmt.format(OffsetDateTime.parse(ts).toInstant()) }
+                                .getOrDefault(ts.take(5))
+                            add(HistoryPoint(label, v))
+                        }
+                        i += step
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun fetchCameraSnapshot(entityId: String): Result<ByteArray> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (currentUrl.isBlank() || currentToken.isBlank()) error("Brak połączenia z HA")
+            val url = "${currentUrl.trimEnd('/')}/api/camera_proxy/$entityId?time=${System.currentTimeMillis()}"
+            val req = Request.Builder()
+                .url(url)
+                .addHeader("Authorization", "Bearer $currentToken")
+                .get()
+                .build()
+            restClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                resp.body?.bytes() ?: error("Pusty obraz")
+            }
+        }
+    }
+
+    suspend fun publishSensorState(
+        entityId: String,
+        state: String,
+        unitOfMeasurement: String,
+        friendlyName: String
+    ) = withContext(Dispatchers.IO) {
+        if (currentUrl.isBlank() || currentToken.isBlank()) return@withContext
+        runCatching {
+            val payload = JSONObject().apply {
+                put("state", state)
+                put(
+                    "attributes",
+                    JSONObject().apply {
+                        put("unit_of_measurement", unitOfMeasurement)
+                        put("friendly_name", friendlyName)
+                        put("state_class", "measurement")
+                    }
+                )
+            }
+            val req = Request.Builder()
+                .url("${currentUrl.trimEnd('/')}/api/states/$entityId")
+                .addHeader("Authorization", "Bearer $currentToken")
+                .post(payload.toString().toRequestBody(JSON_MEDIA))
+                .build()
+            restClient.newCall(req).execute().close()
+        }
+    }
+
     fun requestDailyForecast(entityId: String) {
         if (entityId.isBlank()) return
         forecastEntityId = entityId
@@ -493,7 +761,6 @@ class HomeAssistantClient {
             ws.send(payload.toString())
         }
 
-        // Fallback dla starszych wersji HA (atrybut forecast)
         val rawForecast = _entities.value[entityId]?.attributes?.get("forecast")
         if (!rawForecast.isNullOrBlank() && _forecasts.value.isEmpty()) {
             runCatching {
@@ -521,55 +788,23 @@ class HomeAssistantClient {
                     dtRaw.take(10).ifBlank { "Dzień ${i + 1}" }
                 }.replaceFirstChar { it.uppercase(pl) }
 
-                val high = if (o.has("temperature") && !o.isNull("temperature")) {
-                    o.optDouble("temperature")
-                } else 0.0
-                val low = if (o.has("templow") && !o.isNull("templow")) {
-                    o.optDouble("templow")
-                } else high - 5.0
-                val precip = if (o.has("precipitation_probability") && !o.isNull("precipitation_probability")) {
-                    o.optInt("precipitation_probability")
-                } else null
-                val precipMm = if (o.has("precipitation") && !o.isNull("precipitation")) {
-                    o.optDouble("precipitation")
-                } else null
-                val wind = if (o.has("wind_speed") && !o.isNull("wind_speed")) {
-                    o.optDouble("wind_speed")
-                } else null
-                val windBearing = if (o.has("wind_bearing") && !o.isNull("wind_bearing")) {
-                    bearingToCompass(o.optDouble("wind_bearing", Double.NaN))
-                } else null
-                val humidity = if (o.has("humidity") && !o.isNull("humidity")) {
-                    o.optInt("humidity")
-                } else null
-                val pressure = if (o.has("pressure") && !o.isNull("pressure")) {
-                    o.optInt("pressure")
-                } else null
-                val clouds = if (o.has("cloud_coverage") && !o.isNull("cloud_coverage")) {
-                    o.optInt("cloud_coverage")
-                } else null
-                val uv = if (o.has("uv_index") && !o.isNull("uv_index")) {
-                    o.optDouble("uv_index")
-                } else null
-                val apparent = if (o.has("apparent_temperature") && !o.isNull("apparent_temperature")) {
-                    o.optDouble("apparent_temperature")
-                } else null
-
+                val high = if (o.has("temperature") && !o.isNull("temperature")) o.optDouble("temperature") else 0.0
+                val low = if (o.has("templow") && !o.isNull("templow")) o.optDouble("templow") else high - 5.0
                 add(
                     DailyForecast(
                         dateLabel = dateLabel,
                         condition = o.optString("condition", "partlycloudy"),
                         tempHigh = high,
                         tempLow = low,
-                        precipitationProb = precip,
-                        precipitationMm = precipMm,
-                        windSpeed = wind,
-                        windBearing = windBearing,
-                        humidity = humidity,
-                        pressure = pressure,
-                        cloudCoverage = clouds,
-                        uvIndex = uv,
-                        feelsLikeHigh = apparent
+                        precipitationProb = if (o.has("precipitation_probability") && !o.isNull("precipitation_probability")) o.optInt("precipitation_probability") else null,
+                        precipitationMm = if (o.has("precipitation") && !o.isNull("precipitation")) o.optDouble("precipitation") else null,
+                        windSpeed = if (o.has("wind_speed") && !o.isNull("wind_speed")) o.optDouble("wind_speed") else null,
+                        windBearing = if (o.has("wind_bearing") && !o.isNull("wind_bearing")) bearingToCompass(o.optDouble("wind_bearing", Double.NaN)) else null,
+                        humidity = if (o.has("humidity") && !o.isNull("humidity")) o.optInt("humidity") else null,
+                        pressure = if (o.has("pressure") && !o.isNull("pressure")) o.optInt("pressure") else null,
+                        cloudCoverage = if (o.has("cloud_coverage") && !o.isNull("cloud_coverage")) o.optInt("cloud_coverage") else null,
+                        uvIndex = if (o.has("uv_index") && !o.isNull("uv_index")) o.optDouble("uv_index") else null,
+                        feelsLikeHigh = if (o.has("apparent_temperature") && !o.isNull("apparent_temperature")) o.optDouble("apparent_temperature") else null
                     )
                 )
             }
@@ -583,60 +818,42 @@ class HomeAssistantClient {
         return dirs[idx]
     }
 
-    /**
-     * Wysyła definicję automatyzacji utworzonej na tablecie bezpośrednio do Home Assistant
-     * przez REST API: POST /api/config/automation/config/{id}
-     */
     suspend fun pushAutomationToHa(
         automation: PanelAutomation,
-        allClimateIds: List<String>
+        allClimateIds: List<String>,
+        alarmEntityId: String
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             if (currentUrl.isBlank() || currentToken.isBlank()) {
                 error("Brak konfiguracji połączenia z Home Assistant.")
             }
+            if (!SAFE_FLOW_ID_REGEX.matches(automation.id)) {
+                error("Nieprawidłowe ID automatyzacji.")
+            }
+            val alarmTarget = alarmEntityId.ifBlank { "alarm_control_panel.dom" }
 
             val triggers = JSONArray()
             when (automation.triggerType) {
                 TriggerType.TIME -> triggers.put(
-                    JSONObject().apply {
-                        put("platform", "time")
-                        put("at", "${automation.triggerTime}:00")
-                    }
+                    JSONObject().put("platform", "time").put("at", "${automation.triggerTime}:00")
                 )
                 TriggerType.ENTITY_STATE -> triggers.put(
-                    JSONObject().apply {
-                        put("platform", "state")
-                        put("entity_id", automation.triggerEntityId)
-                        put("to", automation.triggerState)
-                    }
+                    JSONObject()
+                        .put("platform", "state")
+                        .put("entity_id", automation.triggerEntityId)
+                        .put("to", automation.triggerState)
                 )
                 TriggerType.ALARM_ARMED -> triggers.put(
-                    JSONObject().apply {
-                        put("platform", "state")
-                        put("entity_id", "alarm_control_panel.dom")
-                        put("to", "armed_away")
-                    }
+                    JSONObject().put("platform", "state").put("entity_id", alarmTarget).put("to", "armed_away")
                 )
                 TriggerType.ALARM_DISARMED -> triggers.put(
-                    JSONObject().apply {
-                        put("platform", "state")
-                        put("entity_id", "alarm_control_panel.dom")
-                        put("to", "disarmed")
-                    }
+                    JSONObject().put("platform", "state").put("entity_id", alarmTarget).put("to", "disarmed")
                 )
                 TriggerType.MODE_NIGHT -> triggers.put(
-                    JSONObject().apply {
-                        put("platform", "state")
-                        put("entity_id", "alarm_control_panel.dom")
-                        put("to", "armed_night")
-                    }
+                    JSONObject().put("platform", "state").put("entity_id", alarmTarget).put("to", "armed_night")
                 )
                 else -> triggers.put(
-                    JSONObject().apply {
-                        put("platform", "event")
-                        put("event_type", "homepanel_${automation.id}")
-                    }
+                    JSONObject().put("platform", "event").put("event_type", "homepanel_${automation.id}")
                 )
             }
 
@@ -644,10 +861,7 @@ class HomeAssistantClient {
             automation.actions.forEach { action ->
                 when (action.type) {
                     ActionType.ALL_LIGHTS_OFF -> actions.put(
-                        JSONObject().apply {
-                            put("service", "light.turn_off")
-                            put("target", JSONObject().put("entity_id", "all"))
-                        }
+                        JSONObject().put("service", "light.turn_off").put("target", JSONObject().put("entity_id", "all"))
                     )
                     ActionType.LIGHT_ON -> actions.put(
                         JSONObject().apply {
@@ -659,79 +873,37 @@ class HomeAssistantClient {
                         }
                     )
                     ActionType.LIGHT_OFF -> actions.put(
-                        JSONObject().apply {
-                            put("service", "light.turn_off")
-                            put("target", JSONObject().put("entity_id", action.targetEntityId))
-                        }
+                        JSONObject().put("service", "light.turn_off").put("target", JSONObject().put("entity_id", action.targetEntityId))
                     )
                     ActionType.SET_TEMPERATURE -> {
-                        val targets = if (action.targetEntityId.isNotBlank()) {
-                            listOf(action.targetEntityId)
-                        } else allClimateIds
+                        val targets = if (action.targetEntityId.isNotBlank()) listOf(action.targetEntityId) else allClimateIds
                         val temp = action.value.toDoubleOrNull() ?: 18.0
                         targets.forEach { cid ->
                             actions.put(
-                                JSONObject().apply {
-                                    put("service", "climate.set_temperature")
-                                    put("target", JSONObject().put("entity_id", cid))
-                                    put("data", JSONObject().put("temperature", temp))
-                                }
+                                JSONObject()
+                                    .put("service", "climate.set_temperature")
+                                    .put("target", JSONObject().put("entity_id", cid))
+                                    .put("data", JSONObject().put("temperature", temp))
                             )
                         }
                     }
                     ActionType.CLOSE_COVERS -> actions.put(
-                        JSONObject().apply {
-                            put("service", "cover.close_cover")
-                            put(
-                                "target",
-                                JSONObject().put(
-                                    "entity_id",
-                                    action.targetEntityId.ifBlank { "all" }
-                                )
-                            )
-                        }
+                        JSONObject().put("service", "cover.close_cover").put("target", JSONObject().put("entity_id", action.targetEntityId.ifBlank { "all" }))
                     )
                     ActionType.OPEN_COVERS -> actions.put(
-                        JSONObject().apply {
-                            put("service", "cover.open_cover")
-                            put(
-                                "target",
-                                JSONObject().put(
-                                    "entity_id",
-                                    action.targetEntityId.ifBlank { "all" }
-                                )
-                            )
-                        }
+                        JSONObject().put("service", "cover.open_cover").put("target", JSONObject().put("entity_id", action.targetEntityId.ifBlank { "all" }))
                     )
                     ActionType.RUN_SCENE -> actions.put(
-                        JSONObject().apply {
-                            put("service", "scene.turn_on")
-                            put("target", JSONObject().put("entity_id", action.targetEntityId))
-                        }
+                        JSONObject().put("service", "scene.turn_on").put("target", JSONObject().put("entity_id", action.targetEntityId))
                     )
                     ActionType.SWITCH_ON -> actions.put(
-                        JSONObject().apply {
-                            put("service", "switch.turn_on")
-                            put("target", JSONObject().put("entity_id", action.targetEntityId))
-                        }
+                        JSONObject().put("service", "switch.turn_on").put("target", JSONObject().put("entity_id", action.targetEntityId))
                     )
                     ActionType.SWITCH_OFF -> actions.put(
-                        JSONObject().apply {
-                            put("service", "switch.turn_off")
-                            put("target", JSONObject().put("entity_id", action.targetEntityId))
-                        }
+                        JSONObject().put("service", "switch.turn_off").put("target", JSONObject().put("entity_id", action.targetEntityId))
                     )
                     ActionType.ARM_ALARM -> actions.put(
-                        JSONObject().apply {
-                            put("service", "alarm_control_panel.alarm_arm_away")
-                            put(
-                                "target",
-                                JSONObject().put(
-                                    "entity_id",
-                                    action.targetEntityId.ifBlank { "alarm_control_panel.dom" }
-                                )
-                            )
-                        }
+                        JSONObject().put("service", "alarm_control_panel.alarm_arm_away").put("target", JSONObject().put("entity_id", action.targetEntityId.ifBlank { alarmTarget }))
                     )
                 }
             }
@@ -752,19 +924,34 @@ class HomeAssistantClient {
                 .build()
 
             restClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    val body = resp.body?.string().orEmpty()
-                    error("HTTP ${resp.code}: $body")
-                }
+                if (!resp.isSuccessful) error("HTTP ${resp.code}: ${resp.body?.string().orEmpty()}")
             }
-
-            // Przeładuj automatyzacje w HA
             callService("automation", "reload")
         }
+    }
+
+    private fun validateBaseUrl(raw: String): String {
+        val clean = raw.trim().trimEnd('/')
+        if (!clean.startsWith("http://", ignoreCase = true) && !clean.startsWith("https://", ignoreCase = true)) {
+            error("Adres URL musi zaczynać się od http:// lub https://")
+        }
+        return clean
     }
 
     companion object {
         private const val TAG = "HomeAssistantClient"
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+        private val SAFE_ID_REGEX = Regex("^[a-z0-9_]+$")
+        private val SAFE_FLOW_ID_REGEX = Regex("^[A-Za-z0-9_-]+$")
+
+        fun isPrivateLanUrl(url: String): Boolean {
+            val host = url.substringAfter("://").substringBefore("/").substringBefore(":").lowercase()
+            return host == "localhost" ||
+                host == "127.0.0.1" ||
+                host.endsWith(".local") ||
+                host.startsWith("192.168.") ||
+                host.startsWith("10.") ||
+                Regex("^172\\.(1[6-9]|2[0-9]|3[01])\\.").containsMatchIn(host)
+        }
     }
 }

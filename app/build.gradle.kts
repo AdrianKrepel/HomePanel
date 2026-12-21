@@ -33,7 +33,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -86,6 +87,9 @@ dependencies {
 
     // Home Assistant WebSocket + REST client
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // EncryptedSharedPreferences backed by Android Keystore for tokens and PINs
+    implementation("androidx.security:security-crypto:1.1.0-alpha06")
 
     // CameraX for front-camera motion/presence wake detection
     val cameraxVersion = "1.3.4"

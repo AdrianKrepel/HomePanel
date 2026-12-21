@@ -1,6 +1,8 @@
 package pl.homepanel.app
 
 import android.app.Application
+import android.media.AudioManager
+import android.media.ToneGenerator
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
@@ -10,6 +12,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import pl.homepanel.app.data.ActionType
 import pl.homepanel.app.data.ActivityLogEntry
 import pl.homepanel.app.data.AlarmState
@@ -22,24 +25,35 @@ import pl.homepanel.app.data.DemoDataProvider
 import pl.homepanel.app.data.HaAuthMode
 import pl.homepanel.app.data.HaDomain
 import pl.homepanel.app.data.HaEntity
+import pl.homepanel.app.data.HistoryPoint
 import pl.homepanel.app.data.HomeAssistantClient
 import pl.homepanel.app.data.HomeMode
 import pl.homepanel.app.data.NavTab
 import pl.homepanel.app.data.PanelAutomation
 import pl.homepanel.app.data.SensorStatus
 import pl.homepanel.app.data.SettingsStore
+import pl.homepanel.app.data.TabletHealth
 import pl.homepanel.app.data.TriggerType
 import pl.homepanel.app.data.WeatherInfo
+import pl.homepanel.app.sensors.BatteryMonitor
 import pl.homepanel.app.updater.AutoUpdater
 import pl.homepanel.app.updater.UpdateState
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+data class HistoryModalState(
+    val title: String,
+    val unit: String,
+    val points: List<HistoryPoint>
+)
 
 class HomePanelViewModel(application: Application) : AndroidViewModel(application) {
 
     private val store = SettingsStore(application)
     private val haClient = HomeAssistantClient()
     private val autoUpdater = AutoUpdater(application)
+    private val batteryMonitor = BatteryMonitor(application)
 
     private val _settings = MutableStateFlow(store.loadSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
@@ -55,6 +69,9 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
         }
     )
     val updateState: StateFlow<UpdateState> = _updateState.asStateFlow()
+
+    private val _tabletHealth = MutableStateFlow(batteryMonitor.readHealth())
+    val tabletHealth: StateFlow<TabletHealth> = _tabletHealth.asStateFlow()
 
     private val _selectedTab = MutableStateFlow(NavTab.HOME)
     val selectedTab: StateFlow<NavTab> = _selectedTab.asStateFlow()
@@ -92,11 +109,17 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
     private val _sensorStatus = MutableStateFlow(SensorStatus())
     val sensorStatus: StateFlow<SensorStatus> = _sensorStatus.asStateFlow()
 
+    private val _activeCameraEntityId = MutableStateFlow<String?>(null)
+    val activeCameraEntityId: StateFlow<String?> = _activeCameraEntityId.asStateFlow()
+
+    private val _historyModal = MutableStateFlow<HistoryModalState?>(null)
+    val historyModal: StateFlow<HistoryModalState?> = _historyModal.asStateFlow()
+
     private val _activityLog = MutableStateFlow<List<ActivityLogEntry>>(
         listOf(
             ActivityLogEntry(
                 title = "System gotowy",
-                details = "Panel uruchomiony w trybie pulpitu Android 10."
+                details = "Panel uruchomiony (EncryptedSharedPreferences aktywne)."
             )
         )
     )
@@ -111,29 +134,40 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
     private val _isDimmed = MutableStateFlow(false)
     val isDimmed: StateFlow<Boolean> = _isDimmed.asStateFlow()
 
+    // Ochrona brute-force lokalnych prób PIN
+    private var localPinFailedCount = 0
+    private var localPinLockedUntilMs = 0L
+
     private var armJob: Job? = null
+    private var updateLoopJob: Job? = null
     private var lastMinuteKey: String = ""
     private var savedTemperaturesBeforeAlarm: Map<String, Double> = emptyMap()
 
     init {
-        // Obserwuj stan połączenia i encji z Home Assistant
+        autoUpdater.cleanupOldApks()
+
         viewModelScope.launch {
             haClient.status.collect { status ->
-                if (!_settings.value.demoMode) {
-                    _connectionStatus.value = status
-                }
+                if (!_settings.value.demoMode) _connectionStatus.value = status
             }
         }
         viewModelScope.launch {
-            haClient.lastError.collect { err ->
-                _connectionError.value = err
+            haClient.lastError.collect { err -> _connectionError.value = err }
+        }
+        viewModelScope.launch {
+            haClient.refreshedTokens.collect { tokens ->
+                val updated = _settings.value.copy(
+                    haToken = tokens.accessToken,
+                    haRefreshToken = tokens.refreshToken.ifBlank { _settings.value.haRefreshToken }
+                )
+                _settings.value = updated
+                store.saveSettings(updated)
             }
         }
         viewModelScope.launch {
             haClient.entities.collect { map ->
                 if (!_settings.value.demoMode && map.isNotEmpty()) {
                     _entities.value = map
-                    // Automatycznie poproś o prognozę dzienną po pierwszym pobraniu encji
                     if (_dailyForecast.value.isEmpty() || _dailyForecast.value == DemoDataProvider.demoForecast()) {
                         refreshWeatherForecast()
                     }
@@ -142,32 +176,39 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
         }
         viewModelScope.launch {
             haClient.forecasts.collect { list ->
-                if (!_settings.value.demoMode && list.isNotEmpty()) {
-                    _dailyForecast.value = list
-                }
+                if (!_settings.value.demoMode && list.isNotEmpty()) _dailyForecast.value = list
             }
         }
         viewModelScope.launch {
             haClient.stateChanges.collect { evt ->
                 if (!_settings.value.demoMode) {
                     checkEntityAutomations(evt.entityId, evt.newState)
+                    // Auto-podgląd kamery po naciśnięciu dzwonka!
+                    val doorId = _settings.value.doorbellEntityId
+                    val camId = _settings.value.featuredCameraEntityId
+                    if (doorId.isNotBlank() && camId.isNotBlank() &&
+                        evt.entityId.equals(doorId, ignoreCase = true) &&
+                        evt.newState.equals("on", ignoreCase = true)
+                    ) {
+                        registerUserActivity()
+                        _activeCameraEntityId.value = camId
+                        log("Dzwonek do drzwi", "Otwarto podgląd kamery: $camId", isAlert = true)
+                    }
                 }
             }
         }
 
-        // Połącz z HA jeśli nie jesteśmy w trybie demo
         if (!_settings.value.demoMode && _settings.value.haToken.isNotBlank()) {
-            haClient.connect(_settings.value.haUrl, _settings.value.haToken)
+            haClient.connect(_settings.value.haUrl, _settings.value.haToken, _settings.value.haRefreshToken)
         } else {
             _connectionStatus.value = ConnectionStatus.DEMO
         }
 
-        // Harmonogram automatyzacji czasowych (co 15 sekund)
+        // Harmonogram automatyzacji czasowych (co 15s)
         viewModelScope.launch {
             val fmt = DateTimeFormatter.ofPattern("HH:mm")
             while (isActive) {
-                val now = LocalTime.now()
-                val key = now.format(fmt)
+                val key = LocalTime.now().format(fmt)
                 if (key != lastMinuteKey) {
                     lastMinuteKey = key
                     checkTimeAutomations(key)
@@ -176,9 +217,38 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
 
-        // Okresowe sprawdzanie aktualizacji aplikacji (Auto-Updater)
+        // Monitor baterii i Wi-Fi tabletu (odczyt co 60s, wysyłka do HA co 5 min)
         viewModelScope.launch {
-            delay(8_000L) // chwila po starcie, aby sieć była gotowa
+            var tick = 0
+            while (isActive) {
+                val health = batteryMonitor.readHealth()
+                _tabletHealth.value = health
+                if (tick % 5 == 0 && !_settings.value.demoMode && _settings.value.publishBatteryToHa) {
+                    haClient.publishSensorState(
+                        "sensor.homepanel_bateria",
+                        health.batteryPercent.toString(),
+                        "%",
+                        "HomePanel Bateria"
+                    )
+                    haClient.publishSensorState(
+                        "sensor.homepanel_temperatura_baterii",
+                        String.format(Locale.US, "%.1f", health.temperatureCelsius),
+                        "°C",
+                        "HomePanel Temperatura baterii"
+                    )
+                }
+                tick++
+                delay(60_000L)
+            }
+        }
+
+        scheduleAutoUpdateLoop()
+    }
+
+    private fun scheduleAutoUpdateLoop() {
+        updateLoopJob?.cancel()
+        updateLoopJob = viewModelScope.launch {
+            delay(8_000L)
             while (isActive) {
                 val s = _settings.value
                 if (s.autoUpdateEnabled && s.autoUpdateFeedUrl.isNotBlank()) {
@@ -190,6 +260,35 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    // === Ochrona PIN (stałoczasowa + lockout po 5 błędach) ===
+
+    private fun verifyPinWithLockout(entered: String, expected: String, contextLabel: String): Boolean {
+        val now = System.currentTimeMillis()
+        if (localPinLockedUntilMs > now) {
+            val sec = ((localPinLockedUntilMs - now) / 1000L).coerceAtLeast(1L)
+            showToast("Zbyt wiele prób PIN — odczekaj $sec s.")
+            return false
+        }
+        return if (SettingsStore.constantTimeEquals(entered, expected)) {
+            localPinFailedCount = 0
+            true
+        } else {
+            localPinFailedCount++
+            if (localPinFailedCount >= 5) {
+                localPinLockedUntilMs = now + 30_000L
+                localPinFailedCount = 0
+                log("Blokada PIN ($contextLabel)", "Zablokowano wpisywanie na 30 s po 5 błędach.", isAlert = true)
+                showToast("Zablokowano na 30 s po 5 błędnych próbach.")
+            } else {
+                log("Błędny PIN ($contextLabel)", "Próba $localPinFailedCount/5", isAlert = true)
+                showToast("Nieprawidłowy kod PIN ($localPinFailedCount/5)")
+            }
+            false
+        }
+    }
+
+    // === Auto-Updater ===
+
     fun refreshUpdaterPermissions() {
         _updateState.value = _updateState.value.copy(
             isDeviceOwner = autoUpdater.isDeviceOwner(),
@@ -197,9 +296,7 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
         )
     }
 
-    fun openUnknownSourcesSettings() {
-        autoUpdater.openUnknownSourcesSettings()
-    }
+    fun openUnknownSourcesSettings() = autoUpdater.openUnknownSourcesSettings()
 
     fun checkForUpdate(manual: Boolean = true, overrideFeedUrl: String? = null) {
         val url = (overrideFeedUrl ?: _settings.value.autoUpdateFeedUrl).trim()
@@ -223,10 +320,8 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
                         availableUpdate = info,
                         statusMessage = "Dostępna nowa wersja: v${info.versionName} (kod ${info.versionCode})!"
                     )
-                    log("Nowa wersja dostępna", "HomePanel v${info.versionName} (kod ${info.versionCode})")
+                    log("Nowa wersja dostępna", "HomePanel v${info.versionName}")
                     showToast("Dostępna aktualizacja HomePanel v${info.versionName}!")
-
-                    // Jeśli tablet jest Device Owner i włączona jest cicha aktualizacja — instaluj sam!
                     if (_settings.value.autoUpdateSilentIfDeviceOwner && autoUpdater.isDeviceOwner()) {
                         downloadAndInstallUpdate()
                     }
@@ -270,10 +365,7 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
                 )
             }
             dlRes.onSuccess { file ->
-                val instRes = autoUpdater.installApk(
-                    file,
-                    preferSilent = _settings.value.autoUpdateSilentIfDeviceOwner
-                )
+                val instRes = autoUpdater.installApk(file, _settings.value.autoUpdateSilentIfDeviceOwner)
                 instRes.onSuccess { msg ->
                     _updateState.value = _updateState.value.copy(
                         downloading = false,
@@ -301,8 +393,9 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    // === Nawigacja i widoczność encji ===
+
     fun selectTab(tab: NavTab) {
-        // Automatycznie blokuj dostęp administratora po wyjściu z zakładki Więcej
         if (_selectedTab.value == NavTab.MORE && tab != NavTab.MORE) {
             _isAdminUnlocked.value = false
         }
@@ -312,15 +405,11 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun unlockAdminWithPin(pin: String): Boolean {
         registerUserActivity()
-        return if (pin == _settings.value.alarmPin) {
+        return if (verifyPinWithLockout(pin, _settings.value.adminPin, "Admin")) {
             _isAdminUnlocked.value = true
             log("Panel administratora", "Odblokowano dostęp do ustawień Więcej.")
             true
-        } else {
-            log("Błędny PIN (Więcej)", "Nieudana próba wejścia do panelu administratora.", isAlert = true)
-            showToast("Nieprawidłowy kod PIN")
-            false
-        }
+        } else false
     }
 
     fun lockAdmin() {
@@ -328,29 +417,66 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
         showToast("Zablokowano panel administratora")
     }
 
-    /**
-     * Zwraca encje przefiltrowane zgodnie z listą dozwolonych encji ustawioną przez administratora.
-     * Jeśli `allowedEntityIds` jest puste, wszystkie encje są dostępne.
-     */
     fun visibleEntities(): Map<String, HaEntity> {
         val allowed = _settings.value.allowedEntityIds
-        return if (allowed.isEmpty()) {
-            _entities.value
-        } else {
-            _entities.value.filterKeys { it in allowed }
-        }
+        return if (allowed.isEmpty()) _entities.value else _entities.value.filterKeys { it in allowed }
+    }
+
+    private fun isEntityAllowed(entityId: String): Boolean {
+        val allowed = _settings.value.allowedEntityIds
+        return allowed.isEmpty() || entityId in allowed
     }
 
     fun updateAllowedEntities(allowedIds: Set<String>) {
-        val updated = _settings.value.copy(allowedEntityIds = allowedIds)
-        saveSettings(updated)
-        val info = if (allowedIds.isEmpty()) {
-            "wszystkie encje są widoczne"
-        } else {
-            "wybrano ${allowedIds.size} dozwolonych encji"
-        }
-        log("Widoczność encji", "Administrator zaktualizował listę: $info.")
+        saveSettings(_settings.value.copy(allowedEntityIds = allowedIds))
+        val info = if (allowedIds.isEmpty()) "wszystkie encje" else "${allowedIds.size} wybranych encji"
+        log("Widoczność encji", "Zaktualizowano: $info.")
         showToast("Zapisano dostępne encje ($info)")
+    }
+
+    fun hasEnabledPresenceAutomation(): Boolean {
+        return _automations.value.any { it.enabled && it.triggerType == TriggerType.PRESENCE_DETECTED }
+    }
+
+    fun openCameraPreview(cameraEntityId: String? = null) {
+        val target = cameraEntityId?.takeIf { it.isNotBlank() }
+            ?: _settings.value.featuredCameraEntityId.ifBlank {
+                _entities.value.values.firstOrNull { it.domain == HaDomain.CAMERA }?.entityId.orEmpty()
+            }
+        if (target.isBlank()) {
+            showToast("Brak skonfigurowanej kamery.")
+            return
+        }
+        _activeCameraEntityId.value = target
+    }
+
+    fun closeCameraPreview() {
+        _activeCameraEntityId.value = null
+    }
+
+    suspend fun fetchCameraSnapshotBytes(entityId: String): ByteArray? {
+        return if (_settings.value.demoMode) null
+        else haClient.fetchCameraSnapshot(entityId).getOrNull()
+    }
+
+    fun openEntityHistory(entity: HaEntity) {
+        viewModelScope.launch {
+            val points = if (_settings.value.demoMode) {
+                DemoDataProvider.demoHistory(entity.entityId)
+            } else {
+                haClient.fetchEntityHistory24h(entity.entityId)
+                    .getOrDefault(emptyList())
+            }
+            _historyModal.value = HistoryModalState(
+                title = entity.friendlyName,
+                unit = entity.unitOfMeasurement,
+                points = points
+            )
+        }
+    }
+
+    fun closeEntityHistory() {
+        _historyModal.value = null
     }
 
     fun refreshWeatherForecast() {
@@ -361,9 +487,7 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
         val weatherId = _settings.value.featuredWeatherEntityId.ifBlank {
             _entities.value.values.firstOrNull { it.domain == HaDomain.WEATHER }?.entityId.orEmpty()
         }
-        if (weatherId.isNotBlank()) {
-            haClient.requestDailyForecast(weatherId)
-        }
+        if (weatherId.isNotBlank()) haClient.requestDailyForecast(weatherId)
     }
 
     fun openDevicesWithFilter(domain: HaDomain?) {
@@ -372,66 +496,46 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
         registerUserActivity()
     }
 
-    fun setDeviceFilter(domain: HaDomain?) {
-        _selectedDeviceFilter.value = domain
-    }
+    fun setDeviceFilter(domain: HaDomain?) { _selectedDeviceFilter.value = domain }
 
     fun registerUserActivity() {
         _lastInteractionMs.value = System.currentTimeMillis()
-        if (_isDimmed.value) {
-            _isDimmed.value = false
-        }
+        if (_isDimmed.value) _isDimmed.value = false
     }
 
-    fun setScreenDimmed(dimmed: Boolean) {
-        _isDimmed.value = dimmed
-    }
+    fun setScreenDimmed(dimmed: Boolean) { _isDimmed.value = dimmed }
 
-    fun updateSensorStatus(status: SensorStatus) {
-        _sensorStatus.value = status
-    }
+    fun updateSensorStatus(status: SensorStatus) { _sensorStatus.value = status }
 
     fun onPresenceDetectedFromSensor(reason: String) {
         val wasDimmed = _isDimmed.value
         _lastInteractionMs.value = System.currentTimeMillis()
         _isDimmed.value = false
-        if (wasDimmed) {
-            log("Wybudzenie ekranu", "Źródło: $reason")
-        }
-        // Uruchom automatyzacje wyzwalane wykryciem obecności
+        if (wasDimmed) log("Wybudzenie ekranu", "Źródło: $reason")
         val hour = LocalTime.now().hour
         _automations.value
             .filter { it.enabled && it.triggerType == TriggerType.PRESENCE_DETECTED }
             .filter { isWithinHourWindow(hour, it.conditionAfterHour, it.conditionBeforeHour) }
             .forEach { auto ->
-                val cooldownOk = System.currentTimeMillis() - auto.lastRunTimestamp > 60_000L
-                if (cooldownOk) {
-                    runAutomation(auto)
-                }
+                if (System.currentTimeMillis() - auto.lastRunTimestamp > 60_000L) runAutomation(auto)
             }
     }
 
-    fun clearToast() {
-        _toastMessage.value = null
-    }
-
-    private fun showToast(message: String) {
-        _toastMessage.value = message
-    }
+    fun clearToast() { _toastMessage.value = null }
+    private fun showToast(message: String) { _toastMessage.value = message }
 
     private fun log(title: String, details: String, isAlert: Boolean = false) {
         val entry = ActivityLogEntry(title = title, details = details, isAlert = isAlert)
         _activityLog.value = (listOf(entry) + _activityLog.value).take(50)
     }
 
-    // === Pogoda i liczniki pulpitu ===
-
     fun currentWeather(): WeatherInfo {
         val s = _settings.value
         val w = _entities.value[s.featuredWeatherEntityId]
             ?: _entities.value.values.firstOrNull { it.domain == HaDomain.WEATHER }
         val indoor = _entities.value[s.indoorTempEntityId]?.state?.toDoubleOrNull()
-        val temp = indoor ?: w?.currentTemperature ?: 23.0
+        val outdoor = w?.currentTemperature
+        val temp = indoor ?: outdoor ?: 23.0
         val cond = w?.state ?: "partlycloudy"
         val humidity = w?.attributes?.get("humidity")?.toIntOrNull()
         val desc = when (cond.lowercase()) {
@@ -444,10 +548,19 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
             "fog" -> "Mgła"
             else -> "Komfortowo"
         }
-        return WeatherInfo(condition = cond, temperature = temp, humidity = humidity, description = desc)
+        return WeatherInfo(condition = cond, temperature = temp, outdoorTemperature = outdoor, humidity = humidity, description = desc)
     }
 
-    // === Sterowanie trybami domu i ALARMEM ===
+    // === Alarm i tryby domu ===
+
+    private fun playExitBeep() {
+        if (!_settings.value.alarmBeepEnabled) return
+        runCatching {
+            val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 55)
+            tg.startTone(ToneGenerator.TONE_PROP_BEEP, 120)
+            tg.release()
+        }
+    }
 
     fun setHomeMode(mode: HomeMode) {
         registerUserActivity()
@@ -459,7 +572,7 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
                     return
                 }
                 _homeMode.value = HomeMode.HOME
-                store.saveHomeModeOrState(_alarmState.value, _homeMode.value)
+                store.saveAlarmState(_alarmState.value, _homeMode.value)
                 log("Tryb domu", "Aktywowano tryb: W domu")
             }
 
@@ -474,9 +587,7 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
                 showToast("Tryb Noc: światła wyłączone, temp. ${_settings.value.alarmNightTemperature}°C")
             }
 
-            HomeMode.AWAY -> {
-                startArmingAway(delaySeconds = _settings.value.alarmExitDelaySeconds)
-            }
+            HomeMode.AWAY -> startArmingAway(_settings.value.alarmExitDelaySeconds)
         }
     }
 
@@ -495,6 +606,7 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
             var remaining = delaySeconds
             while (remaining > 0) {
                 _armCountdown.value = remaining
+                playExitBeep()
                 delay(1000L)
                 remaining--
             }
@@ -509,7 +621,7 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
         store.saveAlarmState(AlarmState.ARMED_AWAY, HomeMode.AWAY)
         executeAlarmActions(isNight = false)
         fireAutomationsByTrigger(TriggerType.ALARM_ARMED)
-        showToast("Alarm uzbrojony! Światła wyłączone, temp. obniżona do ${_settings.value.alarmAwayTemperature}°C")
+        showToast("Alarm uzbrojony! Światła wyłączone, temp. ${_settings.value.alarmAwayTemperature}°C")
     }
 
     fun cancelArming() {
@@ -523,11 +635,7 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun disarmWithPin(pin: String): Boolean {
         registerUserActivity()
-        if (pin != _settings.value.alarmPin) {
-            log("Błędny kod PIN", "Nieudana próba rozbrojenia alarmu.", isAlert = true)
-            showToast("Nieprawidłowy kod PIN")
-            return false
-        }
+        if (!verifyPinWithLockout(pin, _settings.value.alarmPin, "Alarm")) return false
         armJob?.cancel()
         _armCountdown.value = 0
         _alarmState.value = AlarmState.DISARMED
@@ -538,18 +646,10 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
             _entities.value.values.firstOrNull { it.domain == HaDomain.ALARM }?.entityId.orEmpty()
         }
         if (alarmId.isNotBlank()) {
-            if (_settings.value.demoMode) {
-                updateLocalEntity(alarmId) { it.copy(state = "disarmed") }
-            } else {
-                haClient.callService(
-                    "alarm_control_panel",
-                    "alarm_disarm",
-                    mapOf("entity_id" to alarmId, "code" to pin)
-                )
-            }
+            if (_settings.value.demoMode) updateLocalEntity(alarmId) { it.copy(state = "disarmed") }
+            else haClient.callService("alarm_control_panel", "alarm_disarm", mapOf("entity_id" to alarmId, "code" to pin))
         }
 
-        // Przywróć zapisane wcześniej temperatury komfortowe
         if (savedTemperaturesBeforeAlarm.isNotEmpty()) {
             savedTemperaturesBeforeAlarm.forEach { (entityId, temp) ->
                 setClimateTemperature(entityId, temp, quiet = true)
@@ -557,7 +657,7 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
             log("Alarm rozbrojony", "Przywrócono poprzednie temperatury ogrzewania.")
             savedTemperaturesBeforeAlarm = emptyMap()
         } else {
-            log("Alarm rozbrojony", "System powrócił do trybu: W domu.")
+            log("Alarm rozbrojony", "Powrót do trybu: W domu.")
         }
 
         fireAutomationsByTrigger(TriggerType.ALARM_DISARMED)
@@ -565,15 +665,10 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
         return true
     }
 
-    /**
-     * Główna funkcja alarmu: wyłącza wszędzie oświetlenie, obniża temperaturę
-     * oraz opcjonalnie zamyka rolety i uzbraja centralę alarmową w Home Assistant.
-     */
     private fun executeAlarmActions(isNight: Boolean) {
         val s = _settings.value
         val targetTemp = if (isNight) s.alarmNightTemperature else s.alarmAwayTemperature
 
-        // Zapisz aktualne temperatury przed obniżeniem (do przywrócenia po rozbrojeniu)
         if (savedTemperaturesBeforeAlarm.isEmpty()) {
             savedTemperaturesBeforeAlarm = _entities.value.values
                 .filter { it.domain == HaDomain.CLIMATE && it.targetTemperature != null }
@@ -581,15 +676,8 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         val summary = mutableListOf<String>()
-
-        if (s.alarmTurnOffAllLights) {
-            val count = turnOffAllLights()
-            summary.add("wyłączono $count świateł")
-        }
-
-        val climateCount = setAllClimatesTemperature(targetTemp)
-        summary.add("temp. → ${String.format("%.1f", targetTemp)}°C ($climateCount stref)")
-
+        if (s.alarmTurnOffAllLights) summary.add("wyłączono ${turnOffAllLights()} świateł")
+        summary.add("temp. → ${String.format("%.1f", targetTemp)}°C (${setAllClimatesTemperature(targetTemp)} stref)")
         if (s.alarmCloseCovers && !isNight) {
             val coverCount = closeAllCovers()
             if (coverCount > 0) summary.add("zamknięto $coverCount rolet")
@@ -601,15 +689,8 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
         if (alarmId.isNotBlank()) {
             val service = if (isNight) "alarm_arm_night" else "alarm_arm_away"
             val newState = if (isNight) "armed_night" else "armed_away"
-            if (s.demoMode) {
-                updateLocalEntity(alarmId) { it.copy(state = newState) }
-            } else {
-                haClient.callService(
-                    "alarm_control_panel",
-                    service,
-                    mapOf("entity_id" to alarmId, "code" to s.alarmPin)
-                )
-            }
+            if (s.demoMode) updateLocalEntity(alarmId) { it.copy(state = newState) }
+            else haClient.callService("alarm_control_panel", service, mapOf("entity_id" to alarmId, "code" to s.alarmPin))
         }
 
         log(
@@ -624,41 +705,21 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
         _isDimmed.value = false
         _alarmState.value = AlarmState.TRIGGERED
         store.saveAlarmState(AlarmState.TRIGGERED, _homeMode.value)
-        log(
-            title = "ALERT SOS!",
-            details = "Wysłano sygnał alarmowy. Kontakt: ${_settings.value.sosContactName} (${_settings.value.sosContactPhone})",
-            isAlert = true
-        )
+        log("ALERT SOS!", "Kontakt: ${_settings.value.sosContactName} (${_settings.value.sosContactPhone})", isAlert = true)
         if (!_settings.value.demoMode) {
-            haClient.callService(
-                "persistent_notification",
-                "create",
-                mapOf(
-                    "title" to "ALERT SOS z tabletu HomePanel",
-                    "message" to "Aktywowano przycisk SOS! Sprawdź sytuację w domu."
-                )
-            )
-            haClient.callService(
-                "notify",
-                "notify",
-                mapOf(
-                    "title" to "ALERT SOS",
-                    "message" to "Aktywowano alarm SOS na panelu ściennym!"
-                )
-            )
+            haClient.callService("persistent_notification", "create", mapOf("title" to "ALERT SOS HomePanel", "message" to "Aktywowano przycisk SOS!"))
+            haClient.callService("notify", "notify", mapOf("title" to "ALERT SOS", "message" to "Aktywowano alarm SOS na panelu ściennym!"))
         }
         showToast("ALERT SOS został uruchomiony!")
     }
 
-    // === Sterowanie urządzeniami HA ===
+    // === Sterowanie urządzeniami (światła + CCT, rolety + STOP, media_player, termostaty) ===
 
     fun turnOffAllLights(): Int {
         val lights = _entities.value.values.filter { it.domain == HaDomain.LIGHT }
         if (_settings.value.demoMode) {
             val updated = _entities.value.toMutableMap()
-            lights.forEach { light ->
-                updated[light.entityId] = light.copy(state = "off", brightness = 0)
-            }
+            lights.forEach { updated[it.entityId] = it.copy(state = "off", brightness = 0) }
             _entities.value = updated
         } else {
             haClient.callService("light", "turn_off", mapOf("entity_id" to "all"))
@@ -668,9 +729,7 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setAllClimatesTemperature(temperature: Double): Int {
         val climates = _entities.value.values.filter { it.domain == HaDomain.CLIMATE }
-        climates.forEach { c ->
-            setClimateTemperature(c.entityId, temperature, quiet = true)
-        }
+        climates.forEach { setClimateTemperature(it.entityId, temperature, quiet = true) }
         return climates.size
     }
 
@@ -678,9 +737,7 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
         val covers = _entities.value.values.filter { it.domain == HaDomain.COVER }
         if (_settings.value.demoMode) {
             val updated = _entities.value.toMutableMap()
-            covers.forEach { cover ->
-                updated[cover.entityId] = cover.copy(state = "closed", currentPosition = 0)
-            }
+            covers.forEach { updated[it.entityId] = it.copy(state = "closed", currentPosition = 0) }
             _entities.value = updated
         } else {
             haClient.callService("cover", "close_cover", mapOf("entity_id" to "all"))
@@ -692,14 +749,20 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
         val covers = _entities.value.values.filter { it.domain == HaDomain.COVER }
         if (_settings.value.demoMode) {
             val updated = _entities.value.toMutableMap()
-            covers.forEach { cover ->
-                updated[cover.entityId] = cover.copy(state = "open", currentPosition = 100)
-            }
+            covers.forEach { updated[it.entityId] = it.copy(state = "open", currentPosition = 100) }
             _entities.value = updated
         } else {
             haClient.callService("cover", "open_cover", mapOf("entity_id" to "all"))
         }
         return covers.size
+    }
+
+    fun stopCover(entityId: String) {
+        registerUserActivity()
+        if (!_settings.value.demoMode) {
+            haClient.callService("cover", "stop_cover", mapOf("entity_id" to entityId))
+        }
+        showToast("Zatrzymano roletę")
     }
 
     fun toggleEntity(entityId: String) {
@@ -716,63 +779,35 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
                         )
                     }
                 } else {
-                    haClient.callService(
-                        "light",
-                        if (turnOn) "turn_on" else "turn_off",
-                        mapOf("entity_id" to entityId)
-                    )
+                    haClient.callService("light", if (turnOn) "turn_on" else "turn_off", mapOf("entity_id" to entityId))
                 }
             }
-
             HaDomain.SWITCH -> {
                 val turnOn = !entity.isOn
-                if (_settings.value.demoMode) {
-                    updateLocalEntity(entityId) { it.copy(state = if (turnOn) "on" else "off") }
-                } else {
-                    haClient.callService(
-                        "switch",
-                        if (turnOn) "turn_on" else "turn_off",
-                        mapOf("entity_id" to entityId)
-                    )
-                }
+                if (_settings.value.demoMode) updateLocalEntity(entityId) { it.copy(state = if (turnOn) "on" else "off") }
+                else haClient.callService("switch", if (turnOn) "turn_on" else "turn_off", mapOf("entity_id" to entityId))
             }
-
             HaDomain.COVER -> {
-                val open = entity.state.equals("closed", ignoreCase = true) ||
-                    (entity.currentPosition ?: 0) < 10
+                val open = entity.state.equals("closed", ignoreCase = true) || (entity.currentPosition ?: 0) < 10
                 if (_settings.value.demoMode) {
-                    updateLocalEntity(entityId) {
-                        it.copy(
-                            state = if (open) "open" else "closed",
-                            currentPosition = if (open) 100 else 0
-                        )
-                    }
+                    updateLocalEntity(entityId) { it.copy(state = if (open) "open" else "closed", currentPosition = if (open) 100 else 0) }
                 } else {
-                    haClient.callService(
-                        "cover",
-                        if (open) "open_cover" else "close_cover",
-                        mapOf("entity_id" to entityId)
-                    )
+                    haClient.callService("cover", if (open) "open_cover" else "close_cover", mapOf("entity_id" to entityId))
                 }
             }
-
+            HaDomain.MEDIA_PLAYER -> mediaPlayPause(entityId)
+            HaDomain.CAMERA -> openCameraPreview(entityId)
             HaDomain.SCENE -> activateScene(entityId)
             HaDomain.AUTOMATION -> {
-                val turnOn = !entity.isOn
                 if (!_settings.value.demoMode) {
-                    haClient.callService(
-                        "automation",
-                        if (turnOn) "turn_on" else "turn_off",
-                        mapOf("entity_id" to entityId)
-                    )
+                    haClient.callService("automation", if (!entity.isOn) "turn_on" else "turn_off", mapOf("entity_id" to entityId))
                 }
             }
-
             else -> Unit
         }
     }
 
-    fun setLightBrightness(entityId: String, brightnessPct: Int) {
+    fun setLightBrightness(entityId: String, brightnessPct: Int, colorTempKelvin: Int? = null) {
         registerUserActivity()
         val pct = brightnessPct.coerceIn(0, 100)
         val raw = (pct * 255) / 100
@@ -780,18 +815,17 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
             updateLocalEntity(entityId) {
                 it.copy(
                     state = if (pct > 0) "on" else "off",
-                    brightness = raw
+                    brightness = raw,
+                    colorTempKelvin = colorTempKelvin ?: it.colorTempKelvin
                 )
             }
         } else {
             if (pct == 0) {
                 haClient.callService("light", "turn_off", mapOf("entity_id" to entityId))
             } else {
-                haClient.callService(
-                    "light",
-                    "turn_on",
-                    mapOf("entity_id" to entityId, "brightness_pct" to pct)
-                )
+                val data = mutableMapOf<String, Any?>("entity_id" to entityId, "brightness_pct" to pct)
+                if (colorTempKelvin != null) data["color_temp_kelvin"] = colorTempKelvin
+                haClient.callService("light", "turn_on", data)
             }
         }
     }
@@ -800,40 +834,51 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
         registerUserActivity()
         val pos = position.coerceIn(0, 100)
         if (_settings.value.demoMode) {
-            updateLocalEntity(entityId) {
-                it.copy(
-                    state = if (pos > 0) "open" else "closed",
-                    currentPosition = pos
-                )
-            }
+            updateLocalEntity(entityId) { it.copy(state = if (pos > 0) "open" else "closed", currentPosition = pos) }
         } else {
-            haClient.callService(
-                "cover",
-                "set_cover_position",
-                mapOf("entity_id" to entityId, "position" to pos)
-            )
+            haClient.callService("cover", "set_cover_position", mapOf("entity_id" to entityId, "position" to pos))
         }
     }
 
     fun setClimateTemperature(entityId: String, temp: Double, quiet: Boolean = false) {
         if (!quiet) registerUserActivity()
         val clamped = temp.coerceIn(10.0, 30.0)
+        if (_settings.value.demoMode) updateLocalEntity(entityId) { it.copy(targetTemperature = clamped) }
+        else haClient.callService("climate", "set_temperature", mapOf("entity_id" to entityId, "temperature" to clamped))
+    }
+
+    fun mediaPlayPause(entityId: String) {
+        registerUserActivity()
         if (_settings.value.demoMode) {
-            updateLocalEntity(entityId) { it.copy(targetTemperature = clamped) }
+            updateLocalEntity(entityId) { it.copy(state = if (it.state == "playing") "paused" else "playing") }
         } else {
-            haClient.callService(
-                "climate",
-                "set_temperature",
-                mapOf("entity_id" to entityId, "temperature" to clamped)
-            )
+            haClient.callService("media_player", "media_play_pause", mapOf("entity_id" to entityId))
         }
+    }
+
+    fun mediaNext(entityId: String) {
+        registerUserActivity()
+        if (!_settings.value.demoMode) haClient.callService("media_player", "media_next_track", mapOf("entity_id" to entityId))
+        else showToast("Następny utwór")
+    }
+
+    fun mediaPrevious(entityId: String) {
+        registerUserActivity()
+        if (!_settings.value.demoMode) haClient.callService("media_player", "media_previous_track", mapOf("entity_id" to entityId))
+        else showToast("Poprzedni utwór")
+    }
+
+    fun mediaSetVolume(entityId: String, volume: Float) {
+        registerUserActivity()
+        val clamped = volume.coerceIn(0f, 1f)
+        if (_settings.value.demoMode) updateLocalEntity(entityId) { it.copy(volumeLevel = clamped) }
+        else haClient.callService("media_player", "volume_set", mapOf("entity_id" to entityId, "volume_level" to clamped))
     }
 
     fun activateScene(sceneEntityId: String) {
         registerUserActivity()
         val name = _entities.value[sceneEntityId]?.friendlyName ?: sceneEntityId
         if (_settings.value.demoMode) {
-            // Symulacja efektu sceny w trybie demo
             when (sceneEntityId) {
                 "scene.dobranoc" -> {
                     turnOffAllLights()
@@ -861,19 +906,13 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun toggleCustomMode(tileId: String) {
         registerUserActivity()
-        val current = _settings.value.customModes
-        val updated = current.map { tile ->
+        val updated = _settings.value.customModes.map { tile ->
             if (tile.id == tileId) {
                 val nowActive = !tile.isActive
-                if (nowActive && tile.linkedSceneId.isNotBlank()) {
-                    activateScene(tile.linkedSceneId)
-                } else if (tile.linkedEntityId.isNotBlank()) {
-                    toggleEntity(tile.linkedEntityId)
-                }
+                if (nowActive && tile.linkedSceneId.isNotBlank()) activateScene(tile.linkedSceneId)
+                else if (tile.linkedEntityId.isNotBlank()) toggleEntity(tile.linkedEntityId)
                 tile.copy(isActive = nowActive, accentBlue = nowActive)
-            } else {
-                tile
-            }
+            } else tile
         }
         saveSettings(_settings.value.copy(customModes = updated))
     }
@@ -891,16 +930,14 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
         _entities.value = updated
     }
 
-    // === Automatyzacje tworzone z poziomu panelu ===
+    // === Automatyzacje ===
 
     fun addOrUpdateAutomation(automation: PanelAutomation) {
         registerUserActivity()
         val existing = _automations.value
         val updated = if (existing.any { it.id == automation.id }) {
             existing.map { if (it.id == automation.id) automation else it }
-        } else {
-            listOf(automation) + existing
-        }
+        } else listOf(automation) + existing
         _automations.value = updated
         store.saveAutomations(updated)
         log("Automatyzacja zapisana", "${automation.name} (${automation.triggerType.label})")
@@ -908,9 +945,7 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun toggleAutomationEnabled(id: String) {
-        val updated = _automations.value.map {
-            if (it.id == id) it.copy(enabled = !it.enabled) else it
-        }
+        val updated = _automations.value.map { if (it.id == id) it.copy(enabled = !it.enabled) else it }
         _automations.value = updated
         store.saveAutomations(updated)
     }
@@ -928,11 +963,11 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
         viewModelScope.launch {
-            val climateIds = _entities.value.values
-                .filter { it.domain == HaDomain.CLIMATE }
-                .map { it.entityId }
-            val result = haClient.pushAutomationToHa(automation, climateIds)
-            result.onSuccess {
+            val climateIds = _entities.value.values.filter { it.domain == HaDomain.CLIMATE }.map { it.entityId }
+            val alarmId = _settings.value.alarmEntityId.ifBlank {
+                _entities.value.values.firstOrNull { it.domain == HaDomain.ALARM }?.entityId.orEmpty()
+            }
+            haClient.pushAutomationToHa(automation, climateIds, alarmId).onSuccess {
                 val updated = _automations.value.map {
                     if (it.id == automation.id) it.copy(syncedToHomeAssistant = true) else it
                 }
@@ -949,10 +984,8 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun runAutomation(automation: PanelAutomation) {
         val now = System.currentTimeMillis()
-        automation.actions.forEach { action -> executeAction(action) }
-        val updated = _automations.value.map {
-            if (it.id == automation.id) it.copy(lastRunTimestamp = now) else it
-        }
+        automation.actions.forEach { executeAction(it) }
+        val updated = _automations.value.map { if (it.id == automation.id) it.copy(lastRunTimestamp = now) else it }
         _automations.value = updated
         store.saveAutomations(updated)
         log("Automatyzacja uruchomiona", automation.name)
@@ -961,61 +994,25 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
     private fun executeAction(action: AutomationAction) {
         when (action.type) {
             ActionType.ALL_LIGHTS_OFF -> turnOffAllLights()
-            ActionType.LIGHT_ON -> {
-                if (action.targetEntityId.isNotBlank()) {
-                    val pct = action.value.toIntOrNull() ?: 80
-                    setLightBrightness(action.targetEntityId, pct)
-                }
-            }
-            ActionType.LIGHT_OFF -> {
-                if (action.targetEntityId.isNotBlank()) {
-                    setLightBrightness(action.targetEntityId, 0)
-                }
-            }
+            ActionType.LIGHT_ON -> if (action.targetEntityId.isNotBlank()) setLightBrightness(action.targetEntityId, action.value.toIntOrNull() ?: 80)
+            ActionType.LIGHT_OFF -> if (action.targetEntityId.isNotBlank()) setLightBrightness(action.targetEntityId, 0)
             ActionType.SET_TEMPERATURE -> {
                 val temp = action.value.toDoubleOrNull() ?: 18.0
-                if (action.targetEntityId.isNotBlank()) {
-                    setClimateTemperature(action.targetEntityId, temp, quiet = true)
-                } else {
-                    setAllClimatesTemperature(temp)
-                }
+                if (action.targetEntityId.isNotBlank()) setClimateTemperature(action.targetEntityId, temp, quiet = true)
+                else setAllClimatesTemperature(temp)
             }
-            ActionType.CLOSE_COVERS -> {
-                if (action.targetEntityId.isNotBlank()) {
-                    setCoverPosition(action.targetEntityId, 0)
-                } else {
-                    closeAllCovers()
-                }
+            ActionType.CLOSE_COVERS -> if (action.targetEntityId.isNotBlank()) setCoverPosition(action.targetEntityId, 0) else closeAllCovers()
+            ActionType.OPEN_COVERS -> if (action.targetEntityId.isNotBlank()) setCoverPosition(action.targetEntityId, 100) else openAllCovers()
+            ActionType.RUN_SCENE -> if (action.targetEntityId.isNotBlank()) activateScene(action.targetEntityId)
+            ActionType.SWITCH_ON -> if (action.targetEntityId.isNotBlank()) {
+                if (_settings.value.demoMode) updateLocalEntity(action.targetEntityId) { it.copy(state = "on") }
+                else haClient.callService("switch", "turn_on", mapOf("entity_id" to action.targetEntityId))
             }
-            ActionType.OPEN_COVERS -> {
-                if (action.targetEntityId.isNotBlank()) {
-                    setCoverPosition(action.targetEntityId, 100)
-                } else {
-                    openAllCovers()
-                }
+            ActionType.SWITCH_OFF -> if (action.targetEntityId.isNotBlank()) {
+                if (_settings.value.demoMode) updateLocalEntity(action.targetEntityId) { it.copy(state = "off") }
+                else haClient.callService("switch", "turn_off", mapOf("entity_id" to action.targetEntityId))
             }
-            ActionType.RUN_SCENE -> {
-                if (action.targetEntityId.isNotBlank()) activateScene(action.targetEntityId)
-            }
-            ActionType.SWITCH_ON -> {
-                if (action.targetEntityId.isNotBlank()) {
-                    if (_settings.value.demoMode) {
-                        updateLocalEntity(action.targetEntityId) { it.copy(state = "on") }
-                    } else {
-                        haClient.callService("switch", "turn_on", mapOf("entity_id" to action.targetEntityId))
-                    }
-                }
-            }
-            ActionType.SWITCH_OFF -> {
-                if (action.targetEntityId.isNotBlank()) {
-                    if (_settings.value.demoMode) {
-                        updateLocalEntity(action.targetEntityId) { it.copy(state = "off") }
-                    } else {
-                        haClient.callService("switch", "turn_off", mapOf("entity_id" to action.targetEntityId))
-                    }
-                }
-            }
-            ActionType.ARM_ALARM -> startArmingAway(delaySeconds = 0)
+            ActionType.ARM_ALARM -> startArmingAway(0)
         }
     }
 
@@ -1050,31 +1047,31 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
         if (after == null && before == null) return true
         val start = after ?: 0
         val end = before ?: 23
-        return if (start <= end) {
-            hour in start..end
-        } else {
-            hour >= start || hour <= end
-        }
+        return if (start <= end) hour in start..end else (hour >= start || hour <= end)
     }
 
-    // === Ustawienia i połączenie HA ===
+    // === Ustawienia, logowanie HA i backup ===
 
     fun saveSettings(newSettings: AppSettings) {
         val old = _settings.value
         _settings.value = newSettings
         store.saveSettings(newSettings)
 
+        if (old.autoUpdateIntervalHours != newSettings.autoUpdateIntervalHours ||
+            old.autoUpdateEnabled != newSettings.autoUpdateEnabled
+        ) {
+            scheduleAutoUpdateLoop()
+        }
+
         if (newSettings.demoMode) {
             haClient.disconnect()
             _connectionStatus.value = ConnectionStatus.DEMO
             _connectionError.value = null
             _dailyForecast.value = DemoDataProvider.demoForecast()
-            if (!old.demoMode) {
-                _entities.value = DemoDataProvider.initialEntities()
-            }
+            if (!old.demoMode) _entities.value = DemoDataProvider.initialEntities()
         } else if (old.demoMode || old.haUrl != newSettings.haUrl || old.haToken != newSettings.haToken) {
             if (newSettings.haToken.isNotBlank()) {
-                haClient.connect(newSettings.haUrl, newSettings.haToken)
+                haClient.connect(newSettings.haUrl, newSettings.haToken, newSettings.haRefreshToken)
             } else {
                 _connectionStatus.value = ConnectionStatus.ERROR
                 _connectionError.value = "Zaloguj się loginem i hasłem lub podaj token Home Assistant."
@@ -1089,146 +1086,96 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
         onResult: (Result<String>) -> Unit
     ) {
         viewModelScope.launch {
-            val result = haClient.loginWithCredentials(url, username, password)
-            result.onSuccess { tokens ->
+            haClient.loginWithCredentials(url, username, password).onSuccess { tokens ->
+                // Bezpieczeństwo: NIE zapisujemy surowego hasła — tylko szyfrowane tokeny!
                 val updated = _settings.value.copy(
                     haUrl = url.trim().trimEnd('/'),
                     haAuthMode = HaAuthMode.LOGIN_PASSWORD,
                     haUsername = username.trim(),
-                    haPassword = password,
                     haToken = tokens.accessToken,
                     haRefreshToken = tokens.refreshToken,
                     demoMode = false
                 )
                 saveSettings(updated)
-                log("Home Assistant", "Zalogowano jako ${username.trim()} i połączono.")
-                onResult(Result.success("Zalogowano i połączono z Home Assistant!"))
+                log("Home Assistant", "Zalogowano jako ${username.trim()} (token z auto-odświeżaniem).")
+                onResult(Result.success("Zalogowano! Sesja będzie się automatycznie odświeżać."))
             }.onFailure { err ->
                 onResult(Result.failure(err))
             }
         }
     }
 
-    fun reconnectHa() {
-        val s = _settings.value
-        if (s.demoMode) {
-            showToast("Wyłącz tryb demo, aby połączyć z Home Assistant.")
-            return
-        }
-        haClient.connect(s.haUrl, s.haToken)
+    fun testHaConnection(url: String, token: String, onResult: (Result<String>) -> Unit) {
+        viewModelScope.launch { onResult(haClient.testConnection(url, token)) }
     }
 
-    fun testHaConnection(url: String, token: String, onResult: (Result<String>) -> Unit) {
-        viewModelScope.launch {
-            onResult(haClient.testConnection(url, token))
-        }
+    fun exportBackupJson(): JSONObject = store.exportBackupJson(_settings.value, _automations.value)
+
+    fun importBackupJson(json: JSONObject): String {
+        return runCatching {
+            val (restoredSettings, restoredAutos) = store.importBackupJson(_settings.value, json)
+            _settings.value = restoredSettings
+            if (restoredAutos != null) _automations.value = restoredAutos
+            log("Kopia zapasowa", "Przywrócono konfigurację z pliku JSON.")
+            "Przywrócono konfigurację (tokeny i PIN-y zachowane)"
+        }.getOrElse { "Błąd importu: ${it.message}" }
     }
 
     /**
-     * Obsługuje polecenia wysyłane ze zdalnego panelu WWW (POST /api/action).
+     * Obsługuje polecenia z panelu WWW z pełnym respektowaniem listy allowedEntityIds.
      */
-    fun handleRemoteAction(json: org.json.JSONObject): String {
+    fun handleRemoteAction(json: JSONObject): String {
         val type = json.optString("type")
         val id = json.optString("id")
+
+        val entityBoundTypes = setOf(
+            "toggle_entity", "set_brightness", "set_cover", "cover_stop",
+            "set_temp", "activate_scene", "media_play_pause", "media_next", "media_previous"
+        )
+        if (type in entityBoundTypes && id.isNotBlank() && !isEntityAllowed(id)) {
+            return "Encja zablokowana przez administratora"
+        }
+
         return when (type) {
             "set_mode" -> {
                 val mode = runCatching { HomeMode.valueOf(json.optString("mode")) }.getOrNull()
-                if (mode != null) {
-                    setHomeMode(mode)
-                    "Ustawiono tryb: ${mode.label}"
-                } else "Nieznany tryb"
+                if (mode != null) { setHomeMode(mode); "Ustawiono tryb: ${mode.label}" } else "Nieznany tryb"
             }
-            "cancel_arm" -> {
-                cancelArming()
-                "Anulowano uzbrajanie alarmu"
-            }
-            "disarm" -> {
-                val pin = json.optString("pin")
-                if (disarmWithPin(pin)) "Alarm rozbrojony" else "Nieprawidłowy kod PIN"
-            }
-            "sos" -> {
-                triggerSos()
-                "ALERT SOS uruchomiony!"
-            }
-            "toggle_entity" -> {
-                toggleEntity(id)
-                "Przełączono $id"
-            }
-            "set_brightness" -> {
-                val valPct = json.optInt("value", 0)
-                setLightBrightness(id, valPct)
-                "Jasność $valPct%"
-            }
-            "set_cover" -> {
-                val pos = json.optInt("value", 0)
-                setCoverPosition(id, pos)
-                "Pozycja rolety $pos%"
-            }
+            "cancel_arm" -> { cancelArming(); "Anulowano uzbrajanie alarmu" }
+            "disarm" -> if (disarmWithPin(json.optString("pin"))) "Alarm rozbrojony" else "Nieprawidłowy kod PIN"
+            "sos" -> { triggerSos(); "ALERT SOS uruchomiony!" }
+            "toggle_entity" -> { toggleEntity(id); "Przełączono $id" }
+            "set_brightness" -> { val v = json.optInt("value", 0); setLightBrightness(id, v); "Jasność $v%" }
+            "set_cover" -> { val v = json.optInt("value", 0); setCoverPosition(id, v); "Pozycja rolety $v%" }
+            "cover_stop" -> { stopCover(id); "Zatrzymano roletę" }
             "set_temp" -> {
-                val temp = json.optDouble("value", 21.0)
-                setClimateTemperature(id, temp)
-                "Ustawiono ${String.format(java.util.Locale.US, "%.1f", temp)}°C"
+                val t = json.optDouble("value", 21.0)
+                setClimateTemperature(id, t)
+                "Ustawiono ${String.format(Locale.US, "%.1f", t)}°C"
             }
-            "activate_scene" -> {
-                activateScene(id)
-                "Uruchomiono scenę"
-            }
-            "toggle_custom_mode" -> {
-                toggleCustomMode(id)
-                "Przełączono tryb własny"
-            }
+            "activate_scene" -> { activateScene(id); "Uruchomiono scenę" }
+            "media_play_pause" -> { mediaPlayPause(id); "Odtwarzacz przełączony" }
+            "media_next" -> { mediaNext(id); "Następny utwór" }
+            "media_previous" -> { mediaPrevious(id); "Poprzedni utwór" }
+            "toggle_custom_mode" -> { toggleCustomMode(id); "Przełączono tryb własny" }
             "run_automation" -> {
                 val auto = _automations.value.firstOrNull { it.id == id }
-                if (auto != null) {
-                    runAutomation(auto)
-                    "Uruchomiono: ${auto.name}"
-                } else "Nie znaleziono automatyzacji"
+                if (auto != null) { runAutomation(auto); "Uruchomiono: ${auto.name}" } else "Nie znaleziono automatyzacji"
             }
-            "toggle_automation" -> {
-                toggleAutomationEnabled(id)
-                "Zmieniono status automatyzacji"
-            }
-            "all_lights_off" -> {
-                val n = turnOffAllLights()
-                "Wyłączono świateł: $n"
-            }
-            "close_covers" -> {
-                val n = closeAllCovers()
-                "Zamknięto rolet: $n"
-            }
-            "open_covers" -> {
-                val n = openAllCovers()
-                "Otwarto rolet: $n"
-            }
+            "toggle_automation" -> { toggleAutomationEnabled(id); "Zmieniono status automatyzacji" }
+            "all_lights_off" -> "Wyłączono świateł: ${turnOffAllLights()}"
+            "close_covers" -> "Zamknięto rolet: ${closeAllCovers()}"
+            "open_covers" -> "Otwarto rolet: ${openAllCovers()}"
             "select_tab" -> {
                 val tab = runCatching { NavTab.valueOf(json.optString("tab")) }.getOrNull()
-                if (tab != null) {
-                    selectTab(tab)
-                    "Otwarto: ${tab.label}"
-                } else "Nieznana zakładka"
+                if (tab != null) { selectTab(tab); "Otwarto: ${tab.label}" } else "Nieznana zakładka"
             }
-            "wake" -> {
-                registerUserActivity()
-                "Ekran wybudzony"
-            }
-            "dim" -> {
-                setScreenDimmed(true)
-                "Wygaszacz aktywny"
-            }
-            "check_update" -> {
-                checkForUpdate(manual = true)
-                "Sprawdzanie aktualizacji..."
-            }
-            "install_update" -> {
-                downloadAndInstallUpdate()
-                "Rozpoczęto pobieranie i instalację aktualizacji"
-            }
+            "wake" -> { registerUserActivity(); "Ekran wybudzony" }
+            "dim" -> { setScreenDimmed(true); "Wygaszacz aktywny" }
+            "check_update" -> { checkForUpdate(manual = true); "Sprawdzanie aktualizacji..." }
+            "install_update" -> { downloadAndInstallUpdate(); "Rozpoczęto pobieranie aktualizacji" }
             else -> "Nieznana akcja: $type"
         }
-    }
-
-    private fun SettingsStore.saveHomeModeOrState(alarm: AlarmState, mode: HomeMode) {
-        saveAlarmState(alarm, mode)
     }
 
     override fun onCleared() {

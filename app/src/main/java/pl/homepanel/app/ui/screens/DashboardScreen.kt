@@ -25,18 +25,26 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.BatteryChargingFull
+import androidx.compose.material.icons.outlined.BatteryStd
+import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.DirectionsRun
 import androidx.compose.material.icons.outlined.Favorite
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Lightbulb
 import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material.icons.outlined.NightsStay
+import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Remove
 import androidx.compose.material.icons.outlined.Sensors
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.SkipNext
+import androidx.compose.material.icons.outlined.SkipPrevious
 import androidx.compose.material.icons.outlined.Thermostat
 import androidx.compose.material.icons.outlined.ToggleOn
+import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material.icons.outlined.WbSunny
 import androidx.compose.material.icons.outlined.Window
 import androidx.compose.material3.AlertDialog
@@ -80,10 +88,12 @@ import pl.homepanel.app.data.HaEntity
 import pl.homepanel.app.data.HomeMode
 import pl.homepanel.app.data.PanelAutomation
 import pl.homepanel.app.data.SensorStatus
+import pl.homepanel.app.data.TabletHealth
 import pl.homepanel.app.data.WeatherInfo
 import pl.homepanel.app.ui.components.AlarmWaveBadge
 import pl.homepanel.app.ui.components.CurtainSwitchArt
 import pl.homepanel.app.ui.components.GlassCard
+import pl.homepanel.app.ui.components.LightDetailDialog
 import pl.homepanel.app.ui.components.PendantLampArt
 import pl.homepanel.app.ui.components.WeatherArt
 import pl.homepanel.app.ui.theme.PanelColors
@@ -97,6 +107,7 @@ fun DashboardScreen(
     settings: AppSettings,
     entities: Map<String, HaEntity>,
     weather: WeatherInfo,
+    tabletHealth: TabletHealth,
     homeMode: HomeMode,
     alarmState: AlarmState,
     automations: List<PanelAutomation>,
@@ -109,9 +120,15 @@ fun DashboardScreen(
     onOpenSecurity: () -> Unit,
     onToggleEntity: (String) -> Unit,
     onSetCoverPosition: (String, Int) -> Unit,
-    onSetLightBrightness: (String, Int) -> Unit,
+    onStopCover: (String) -> Unit,
+    onSetLightBrightness: (String, Int, Int?) -> Unit,
     onActivateScene: (String) -> Unit,
     onSetClimateTemperature: (String, Double) -> Unit,
+    onMediaPlayPause: (String) -> Unit,
+    onMediaNext: (String) -> Unit,
+    onMediaPrevious: (String) -> Unit,
+    onOpenCamera: (String?) -> Unit,
+    onOpenHistory: (HaEntity) -> Unit,
     onToggleAutomation: (String) -> Unit,
     onRunAutomation: (PanelAutomation) -> Unit,
     onOpenWeatherFullscreen: () -> Unit,
@@ -119,10 +136,9 @@ fun DashboardScreen(
 ) {
     val pagerState = rememberPagerState(pageCount = { 2 })
 
-    // Dialog edycji kafelka 2x2
     var editingTile by remember { mutableStateOf<CustomModeTile?>(null) }
-    // Dialog precyzyjnego sterowania roletami
     var coverDialogEntity by remember { mutableStateOf<HaEntity?>(null) }
+    var lightDialogEntity by remember { mutableStateOf<HaEntity?>(null) }
 
     Column(modifier = modifier.fillMaxSize()) {
         HorizontalPager(
@@ -145,17 +161,24 @@ fun DashboardScreen(
                     onOpenScenes = onOpenScenes,
                     onToggleEntity = onToggleEntity,
                     onOpenCoverDialog = { coverDialogEntity = it },
-                    onSetLightBrightness = onSetLightBrightness,
+                    onOpenLightDialog = { lightDialogEntity = it },
+                    onSetLightBrightness = { id, pct -> onSetLightBrightness(id, pct, null) },
                     onActivateScene = onActivateScene,
                     onWeatherClick = onOpenWeatherFullscreen
                 )
 
                 else -> DashboardSecondPage(
                     entities = entities,
+                    tabletHealth = tabletHealth,
                     alarmState = alarmState,
                     automations = automations,
                     sensorStatus = sensorStatus,
                     onSetClimateTemperature = onSetClimateTemperature,
+                    onMediaPlayPause = onMediaPlayPause,
+                    onMediaNext = onMediaNext,
+                    onMediaPrevious = onMediaPrevious,
+                    onOpenCamera = { onOpenCamera(null) },
+                    onOpenHistory = onOpenHistory,
                     onToggleAutomation = onToggleAutomation,
                     onRunAutomation = onRunAutomation,
                     onOpenSecurity = onOpenSecurity
@@ -270,7 +293,7 @@ fun DashboardScreen(
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Button(
                             onClick = {
@@ -280,7 +303,17 @@ fun DashboardScreen(
                             modifier = Modifier.weight(1f),
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF343842))
                         ) {
-                            Text("Zamknij", color = Color.White)
+                            Text("Zamknij", color = Color.White, fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = {
+                                onStopCover(cover.entityId)
+                                coverDialogEntity = null
+                            },
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(containerColor = PanelColors.Danger.copy(alpha = 0.85f))
+                        ) {
+                            Text("STOP", color = Color.White, fontSize = 12.sp)
                         }
                         Button(
                             onClick = {
@@ -290,7 +323,7 @@ fun DashboardScreen(
                             modifier = Modifier.weight(1f),
                             colors = ButtonDefaults.buttonColors(containerColor = PanelColors.AmberAccent)
                         ) {
-                            Text("Otwórz", color = Color.Black)
+                            Text("Otwórz", color = Color.Black, fontSize = 12.sp)
                         }
                     }
                 }
@@ -313,6 +346,14 @@ fun DashboardScreen(
             }
         )
     }
+
+    lightDialogEntity?.let { light ->
+        LightDetailDialog(
+            entity = light,
+            onDismiss = { lightDialogEntity = null },
+            onApply = { pct, kelvin -> onSetLightBrightness(light.entityId, pct, kelvin) }
+        )
+    }
 }
 
 @Composable
@@ -329,6 +370,7 @@ private fun DashboardMainPage(
     onOpenScenes: () -> Unit,
     onToggleEntity: (String) -> Unit,
     onOpenCoverDialog: (HaEntity) -> Unit,
+    onOpenLightDialog: (HaEntity) -> Unit,
     onSetLightBrightness: (String, Int) -> Unit,
     onActivateScene: (String) -> Unit,
     onWeatherClick: () -> Unit
@@ -434,12 +476,9 @@ private fun DashboardMainPage(
             )
             DimmerFeatureCard(
                 entity = featuredDimmer,
-                onToggle = {
-                    featuredDimmer?.let { onToggleEntity(it.entityId) }
-                },
-                onBrightnessChange = { pct ->
-                    featuredDimmer?.let { onSetLightBrightness(it.entityId, pct) }
-                },
+                onToggle = { featuredDimmer?.let { onToggleEntity(it.entityId) } },
+                onMore = { featuredDimmer?.let(onOpenLightDialog) },
+                onBrightnessChange = { pct -> featuredDimmer?.let { onSetLightBrightness(it.entityId, pct) } },
                 modifier = Modifier
                     .weight(0.38f)
                     .fillMaxWidth()
@@ -458,7 +497,8 @@ private fun ClockWeatherCard(
     LaunchedEffect(Unit) {
         while (true) {
             now = LocalDateTime.now()
-            delay(5_000L)
+            val delayMs = ((60 - now.second) * 1000L).coerceAtLeast(1000L)
+            delay(delayMs)
         }
     }
 
@@ -525,12 +565,27 @@ private fun ClockWeatherCard(
                     fontSize = 14.sp,
                     maxLines = 1
                 )
-                Text(
-                    text = "${String.format(Locale.US, "%.1f", weather.temperature)}°",
-                    color = PanelColors.TextPrimary,
-                    fontSize = 28.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
+                Row(
+                    verticalAlignment = Alignment.Bottom,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "${String.format(Locale.US, "%.1f", weather.temperature)}°",
+                        color = PanelColors.TextPrimary,
+                        fontSize = 28.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (weather.outdoorTemperature != null &&
+                        kotlin.math.abs(weather.outdoorTemperature - weather.temperature) >= 0.4
+                    ) {
+                        Text(
+                            text = "zewn. ${String.format(Locale.US, "%.1f", weather.outdoorTemperature)}°",
+                            color = PanelColors.TextSecondary,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(bottom = 4.dp)
+                        )
+                    }
+                }
             }
         }
     }
@@ -730,11 +785,12 @@ fun WeatherFullscreenOverlay(
                     }
                 }
 
-                // 7 kafelków dni na całą szerokość ekranu z dużymi ikonami
+                // 7 kafelków dni na całą szerokość ekranu (responsywna wysokość weight() dla 1024x600+)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(if (selectedDay != null) 250.dp else 320.dp),
+                        .weight(1f, fill = false)
+                        .height(if (selectedDay != null) 225.dp else 300.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     forecast.take(7).forEachIndexed { index, day ->
@@ -1336,6 +1392,7 @@ private fun ScenesFeatureCard(
 private fun DimmerFeatureCard(
     entity: HaEntity?,
     onToggle: () -> Unit,
+    onMore: () -> Unit,
     onBrightnessChange: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1358,12 +1415,21 @@ private fun DimmerFeatureCard(
             .border(1.dp, PanelColors.CardBorder, shape)
             .padding(18.dp)
     ) {
+        IconButton(
+            onClick = onMore,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .size(28.dp)
+        ) {
+            Icon(Icons.Outlined.MoreHoriz, contentDescription = "Jasność i barwa CCT", tint = PanelColors.TextSecondary)
+        }
+
         // Lampa wisząca po prawej stronie (kliknięcie włącza/wyłącza)
         PendantLampArt(
             brightnessFraction = sliderVal / 100f,
             modifier = Modifier
-                .align(Alignment.TopEnd)
-                .size(width = 96.dp, height = 104.dp)
+                .align(Alignment.BottomEnd)
+                .size(width = 92.dp, height = 96.dp)
                 .clickable(onClick = onToggle)
         )
 
@@ -1422,111 +1488,116 @@ private fun DimmerFeatureCard(
 }
 
 /**
- * Druga strona pulpitu: szybkie sterowanie temperaturą (ogrzewaniem),
- * podgląd alarmu, szybkie automatyzacje i status czujników obecności.
+ * Druga strona pulpitu: termostaty, energia/PV, odtwarzacz mediów, kamera,
+ * kalendarz/zadania, automatyzacje, bateria tabletu i czujniki obecności.
  */
 @Composable
 private fun DashboardSecondPage(
     entities: Map<String, HaEntity>,
+    tabletHealth: TabletHealth,
     alarmState: AlarmState,
     automations: List<PanelAutomation>,
     sensorStatus: SensorStatus,
     onSetClimateTemperature: (String, Double) -> Unit,
+    onMediaPlayPause: (String) -> Unit,
+    onMediaNext: (String) -> Unit,
+    onMediaPrevious: (String) -> Unit,
+    onOpenCamera: () -> Unit,
+    onOpenHistory: (HaEntity) -> Unit,
     onToggleAutomation: (String) -> Unit,
     onRunAutomation: (PanelAutomation) -> Unit,
     onOpenSecurity: () -> Unit
 ) {
     val climates = entities.values.filter { it.domain == HaDomain.CLIMATE }
+    val energySensors = entities.values.filter { it.isEnergySensor }.take(3)
+    val mediaPlayer = entities.values.firstOrNull { it.domain == HaDomain.MEDIA_PLAYER }
+    val calendarItem = entities.values.firstOrNull { it.domain == HaDomain.CALENDAR }
+    val todoItem = entities.values.firstOrNull { it.domain == HaDomain.TODO }
 
     Column(
         modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Górny wiersz: termostaty
+        // Wiersz 1: Termostaty + Energia/PV
         Row(
             modifier = Modifier
-                .weight(0.45f)
+                .weight(0.42f)
                 .fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            if (climates.isEmpty()) {
-                GlassCard(modifier = Modifier.fillMaxSize()) {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text(
-                            "Brak encji ogrzewania (climate.*) z Home Assistant",
-                            color = PanelColors.TextSecondary
-                        )
+            climates.take(2).forEach { climate ->
+                val target = climate.targetTemperature ?: 21.0
+                GlassCard(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text(climate.friendlyName, color = PanelColors.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("Pokój: ${String.format(Locale.US, "%.1f", climate.currentTemperature ?: target)}°C", color = PanelColors.TextSecondary, fontSize = 12.sp)
+                            }
+                            Icon(Icons.Outlined.Thermostat, null, tint = PanelColors.AmberAccent)
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            IconButton(
+                                onClick = { onSetClimateTemperature(climate.entityId, target - 0.5) },
+                                modifier = Modifier.size(40.dp).clip(CircleShape).background(Color(0xFF2B2F38))
+                            ) { Icon(Icons.Outlined.Remove, null, tint = Color.White) }
+                            Text("${String.format(Locale.US, "%.1f", target)}°C", color = PanelColors.TextPrimary, fontSize = 26.sp, fontWeight = FontWeight.Light)
+                            IconButton(
+                                onClick = { onSetClimateTemperature(climate.entityId, target + 0.5) },
+                                modifier = Modifier.size(40.dp).clip(CircleShape).background(PanelColors.AmberAccent)
+                            ) { Icon(Icons.Outlined.Add, null, tint = Color.Black) }
+                        }
                     }
                 }
-            } else {
-                climates.take(3).forEach { climate ->
-                    val target = climate.targetTemperature ?: 21.0
-                    GlassCard(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(18.dp),
-                            verticalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column {
-                                    Text(
-                                        climate.friendlyName,
-                                        color = PanelColors.TextPrimary,
-                                        fontSize = 16.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        "Aktualna: ${String.format(Locale.US, "%.1f", climate.currentTemperature ?: target)}°C",
-                                        color = PanelColors.TextSecondary,
-                                        fontSize = 12.sp
-                                    )
-                                }
-                                Icon(
-                                    imageVector = Icons.Outlined.Thermostat,
-                                    contentDescription = null,
-                                    tint = PanelColors.AmberAccent
-                                )
-                            }
+            }
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                IconButton(
-                                    onClick = { onSetClimateTemperature(climate.entityId, target - 0.5) },
+            // Karta Energii / Fotowoltaiki (kliknięcie otwiera wykres 24h)
+            GlassCard(
+                modifier = Modifier
+                    .weight(1.1f)
+                    .fillMaxHeight()
+                    .clickable { energySensors.firstOrNull()?.let(onOpenHistory) }
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxSize().padding(16.dp),
+                    verticalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Outlined.Bolt, null, tint = PanelColors.Success, modifier = Modifier.size(20.dp))
+                        Text("Energia i PV (wykres 24h)", color = PanelColors.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                    }
+                    if (energySensors.isEmpty()) {
+                        Text("Brak czujników W / kW / kWh", color = PanelColors.TextMuted, fontSize = 12.sp)
+                    } else {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            energySensors.forEach { s ->
+                                Column(
                                     modifier = Modifier
-                                        .size(44.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(0xFF2B2F38))
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { onOpenHistory(s) }
+                                        .padding(4.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
-                                    Icon(Icons.Outlined.Remove, null, tint = Color.White)
-                                }
-                                Text(
-                                    "${String.format(Locale.US, "%.1f", target)}°C",
-                                    color = PanelColors.TextPrimary,
-                                    fontSize = 30.sp,
-                                    fontWeight = FontWeight.Light
-                                )
-                                IconButton(
-                                    onClick = { onSetClimateTemperature(climate.entityId, target + 0.5) },
-                                    modifier = Modifier
-                                        .size(44.dp)
-                                        .clip(CircleShape)
-                                        .background(PanelColors.AmberAccent)
-                                ) {
-                                    Icon(Icons.Outlined.Add, null, tint = Color.Black)
+                                    Text("${s.state} ${s.unitOfMeasurement}", color = PanelColors.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                    Text(s.friendlyName, color = PanelColors.TextMuted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         }
@@ -1535,154 +1606,149 @@ private fun DashboardSecondPage(
             }
         }
 
-        // Dolny wiersz: Szybkie automatyzacje + status czujników i alarmu
+        // Wiersz 2: Media Player + Kalendarz/Zadania + Automatyzacje / Kamera / Bateria
         Row(
             modifier = Modifier
-                .weight(0.55f)
+                .weight(0.58f)
                 .fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // Lewa kolumna: Szybkie automatyzacje
             GlassCard(
                 modifier = Modifier
-                    .weight(0.62f)
+                    .weight(0.45f)
                     .fillMaxHeight()
             ) {
                 Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    modifier = Modifier.fillMaxSize().padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Outlined.Bolt, null, tint = PanelColors.AmberAccent)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            "Szybkie automatyzacje",
-                            color = PanelColors.TextPrimary,
-                            fontSize = 17.sp
-                        )
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Outlined.Bolt, null, tint = PanelColors.AmberAccent, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Automatyzacje", color = PanelColors.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                        }
+                        IconButton(onClick = onOpenCamera, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Outlined.Videocam, contentDescription = "Podgląd kamery", tint = PanelColors.Info)
+                        }
                     }
                     automations.take(3).forEach { auto ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
+                                .clip(RoundedCornerShape(10.dp))
                                 .background(Color(0x55292D36))
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    auto.name,
-                                    color = PanelColors.TextPrimary,
-                                    fontSize = 14.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    auto.triggerType.label,
-                                    color = PanelColors.TextSecondary,
-                                    fontSize = 11.sp
-                                )
-                            }
-                            IconButton(onClick = { onRunAutomation(auto) }) {
-                                Icon(
-                                    Icons.Outlined.PlayArrow,
-                                    contentDescription = "Uruchom",
-                                    tint = PanelColors.AmberAccent
-                                )
+                            Text(auto.name, color = PanelColors.TextPrimary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                            IconButton(onClick = { onRunAutomation(auto) }, modifier = Modifier.size(30.dp)) {
+                                Icon(Icons.Outlined.PlayArrow, null, tint = PanelColors.AmberAccent, modifier = Modifier.size(18.dp))
                             }
                             Switch(
                                 checked = auto.enabled,
                                 onCheckedChange = { onToggleAutomation(auto.id) },
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = Color.White,
-                                    checkedTrackColor = PanelColors.AmberAccent
-                                )
+                                colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = PanelColors.AmberAccent)
                             )
                         }
                     }
                 }
             }
 
+            // Środkowa kolumna: Odtwarzacz mediów + Kalendarz / Lista zakupów
             Column(
                 modifier = Modifier
-                    .weight(0.38f)
+                    .weight(0.30f)
                     .fillMaxHeight(),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                GlassCard(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .clickable(onClick = onOpenSecurity)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Shield,
-                            contentDescription = null,
-                            tint = if (alarmState == AlarmState.DISARMED) PanelColors.Success else PanelColors.Danger,
-                            modifier = Modifier.size(34.dp)
-                        )
-                        Column {
-                            Text("System alarmowy", color = PanelColors.TextSecondary, fontSize = 12.sp)
+                GlassCard(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.SpaceBetween) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Outlined.MusicNote, null, tint = PanelColors.VioletEnd, modifier = Modifier.size(18.dp))
                             Text(
-                                alarmState.label,
-                                color = PanelColors.TextPrimary,
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.Medium
+                                mediaPlayer?.mediaTitle?.ifBlank { mediaPlayer.friendlyName } ?: "Brak odtwarzacza",
+                                color = PanelColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis
                             )
+                        }
+                        if (mediaPlayer != null) {
+                            Text(mediaPlayer.mediaArtist.ifBlank { mediaPlayer.state }, color = PanelColors.TextMuted, fontSize = 11.sp, maxLines = 1)
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                                IconButton(onClick = { onMediaPrevious(mediaPlayer.entityId) }, modifier = Modifier.size(34.dp)) {
+                                    Icon(Icons.Outlined.SkipPrevious, null, tint = Color.White)
+                                }
+                                IconButton(
+                                    onClick = { onMediaPlayPause(mediaPlayer.entityId) },
+                                    modifier = Modifier.size(36.dp).clip(CircleShape).background(PanelColors.AmberAccent)
+                                ) {
+                                    Icon(
+                                        if (mediaPlayer.state.equals("playing", true)) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
+                                        null, tint = Color.Black
+                                    )
+                                }
+                                IconButton(onClick = { onMediaNext(mediaPlayer.entityId) }, modifier = Modifier.size(34.dp)) {
+                                    Icon(Icons.Outlined.SkipNext, null, tint = Color.White)
+                                }
+                            }
                         }
                     }
                 }
 
-                GlassCard(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                Icons.Outlined.Sensors,
-                                null,
-                                tint = PanelColors.Info,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                "Czujniki obecności tabletu",
-                                color = PanelColors.TextPrimary,
-                                fontSize = 14.sp
-                            )
+                GlassCard(modifier = Modifier.weight(0.9f).fillMaxWidth()) {
+                    Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.Center) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Outlined.CalendarMonth, null, tint = PanelColors.AmberAccent, modifier = Modifier.size(17.dp))
+                            Text("Domowy terminarz", color = PanelColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                         }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            calendarItem?.attributes?.get("message") ?: "Brak nadchodzących wydarzeń",
+                            color = PanelColors.TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            todoItem?.let { "Zakupy: ${it.attributes["summary"] ?: it.state}" } ?: "",
+                            color = PanelColors.TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            // Prawa kolumna: Alarm + Bateria tabletu i czujniki
+            Column(
+                modifier = Modifier
+                    .weight(0.25f)
+                    .fillMaxHeight(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                GlassCard(modifier = Modifier.weight(0.9f).fillMaxWidth().clickable(onClick = onOpenSecurity)) {
+                    Row(modifier = Modifier.fillMaxSize().padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Icon(Icons.Outlined.Shield, null, tint = if (alarmState == AlarmState.DISARMED) PanelColors.Success else PanelColors.Danger, modifier = Modifier.size(28.dp))
+                        Column {
+                            Text("Alarm", color = PanelColors.TextMuted, fontSize = 11.sp)
+                            Text(alarmState.label, color = PanelColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+
+                GlassCard(modifier = Modifier.weight(1.1f).fillMaxWidth()) {
+                    Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.Start) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(
+                                if (tabletHealth.isCharging) Icons.Outlined.BatteryChargingFull else Icons.Outlined.BatteryStd,
+                                null,
+                                tint = if (tabletHealth.batteryPercent < 20) PanelColors.Danger else PanelColors.Success,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text("Bateria ${tabletHealth.batteryPercent}%", color = PanelColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        }
+                        Text("${String.format(Locale.US, "%.1f", tabletHealth.temperatureCelsius)}°C • ${tabletHealth.wifiSsid}", color = PanelColors.TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            "Światło: ${sensorStatus.lastLightLux?.toInt()?.toString() ?: "—"} lx  •  " +
-                                "Zbliż.: ${sensorStatus.lastProximityCm?.toString() ?: "—"} cm  •  " +
-                                "Kamera: ${sensorStatus.lastMotionScore.toInt()}",
-                            color = PanelColors.TextSecondary,
-                            fontSize = 12.sp
-                        )
-                        Text(
-                            "Ostatnie wybudzenie: ${sensorStatus.lastWakeReason}",
-                            color = PanelColors.TextMuted,
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Icon(Icons.Outlined.Sensors, null, tint = PanelColors.Info, modifier = Modifier.size(15.dp))
+                            Text("${sensorStatus.lastLightLux?.toInt() ?: "—"} lx • ruch ${sensorStatus.lastMotionScore.toInt()}", color = PanelColors.TextMuted, fontSize = 10.sp)
+                        }
                     }
                 }
             }

@@ -1,12 +1,38 @@
 package pl.homepanel.app.data
 
 import android.content.Context
+import android.content.SharedPreferences
+import android.util.Log
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
 
 class SettingsStore(context: Context) {
 
-    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val prefs: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    // Tajne dane (tokeny HA, PIN-y) przechowywane w EncryptedSharedPreferences (Android Keystore)
+    private val securePrefs: SharedPreferences = createSecurePrefs(context)
+
+    private fun createSecurePrefs(context: Context): SharedPreferences {
+        return runCatching {
+            val masterKey = MasterKey.Builder(context)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            EncryptedSharedPreferences.create(
+                context,
+                SECURE_PREFS_NAME,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            )
+        }.getOrElse { e ->
+            Log.w(TAG, "Brak wsparcia EncryptedSharedPreferences — używam trybu awaryjnego: ${e.message}")
+            context.getSharedPreferences("${SECURE_PREFS_NAME}_fallback", Context.MODE_PRIVATE)
+        }
+    }
 
     fun loadSettings(): AppSettings {
         val raw = prefs.getString(KEY_SETTINGS, null) ?: return AppSettings()
@@ -48,17 +74,40 @@ class SettingsStore(context: Context) {
                 HaAuthMode.valueOf(obj.optString("haAuthMode", HaAuthMode.TOKEN.name))
             }.getOrDefault(HaAuthMode.TOKEN)
 
+            // Bezpieczna migracja ze starszej wersji (gdy sekrety były w zwykłym JSON)
+            val legacyToken = obj.optString("haToken", "")
+            val legacyRefresh = obj.optString("haRefreshToken", "")
+            val legacyAlarmPin = obj.optString("alarmPin", "")
+            val haToken = securePrefs.getString(KEY_HA_TOKEN, null) ?: legacyToken
+            val haRefreshToken = securePrefs.getString(KEY_HA_REFRESH_TOKEN, null) ?: legacyRefresh
+            val alarmPin = securePrefs.getString(KEY_ALARM_PIN, null)
+                ?: legacyAlarmPin.ifBlank { "1234" }
+            val adminPin = securePrefs.getString(KEY_ADMIN_PIN, null) ?: alarmPin
+
+            if (legacyToken.isNotBlank() || legacyRefresh.isNotBlank() ||
+                legacyAlarmPin.isNotBlank() || obj.has("haPassword")
+            ) {
+                saveSecrets(haToken, haRefreshToken, alarmPin, adminPin)
+                obj.remove("haPassword")
+                obj.remove("haToken")
+                obj.remove("haRefreshToken")
+                obj.remove("alarmPin")
+                prefs.edit().putString(KEY_SETTINGS, obj.toString()).apply()
+            }
+
             AppSettings(
                 haUrl = obj.optString("haUrl", "http://homeassistant.local:8123"),
                 haAuthMode = authMode,
                 haUsername = obj.optString("haUsername", ""),
-                haPassword = obj.optString("haPassword", ""),
-                haToken = obj.optString("haToken", ""),
-                haRefreshToken = obj.optString("haRefreshToken", ""),
+                haToken = haToken,
+                haRefreshToken = haRefreshToken,
                 allowedEntityIds = allowedEntityIds,
                 demoMode = obj.optBoolean("demoMode", true),
-                alarmPin = obj.optString("alarmPin", "1234"),
+                alarmPin = alarmPin,
+                adminPin = adminPin,
                 alarmExitDelaySeconds = obj.optInt("alarmExitDelaySeconds", 10),
+                alarmBeepEnabled = obj.optBoolean("alarmBeepEnabled", true),
+                confirmNightMode = obj.optBoolean("confirmNightMode", true),
                 alarmAwayTemperature = obj.optDouble("alarmAwayTemperature", 18.0),
                 alarmNightTemperature = obj.optDouble("alarmNightTemperature", 19.5),
                 alarmTurnOffAllLights = obj.optBoolean("alarmTurnOffAllLights", true),
@@ -69,10 +118,14 @@ class SettingsStore(context: Context) {
                 featuredSceneEntityId = obj.optString("featuredSceneEntityId", "scene.wieczorny_relaks"),
                 featuredWeatherEntityId = obj.optString("featuredWeatherEntityId", "weather.dom"),
                 indoorTempEntityId = obj.optString("indoorTempEntityId", "sensor.temperatura_salon"),
+                featuredCameraEntityId = obj.optString("featuredCameraEntityId", "camera.wejscie"),
+                doorbellEntityId = obj.optString("doorbellEntityId", "binary_sensor.dzwonek"),
+                publishBatteryToHa = obj.optBoolean("publishBatteryToHa", true),
                 kioskImmersiveMode = obj.optBoolean("kioskImmersiveMode", true),
                 kioskAutoStartOnBoot = obj.optBoolean("kioskAutoStartOnBoot", true),
                 kioskLockSettingsWithPin = obj.optBoolean("kioskLockSettingsWithPin", true),
                 screensaverTimeoutSeconds = obj.optInt("screensaverTimeoutSeconds", 60),
+                nightClockModeEnabled = obj.optBoolean("nightClockModeEnabled", true),
                 dimmedBrightness = obj.optDouble("dimmedBrightness", 0.02).toFloat(),
                 activeBrightness = obj.optDouble("activeBrightness", 0.90).toFloat(),
                 wakeWithProximity = obj.optBoolean("wakeWithProximity", true),
@@ -82,7 +135,7 @@ class SettingsStore(context: Context) {
                 cameraSensitivity = obj.optDouble("cameraSensitivity", 18.0).toFloat(),
                 sosContactName = obj.optString("sosContactName", "Domownik / Ochrona"),
                 sosContactPhone = obj.optString("sosContactPhone", "112"),
-                remoteWebEnabled = obj.optBoolean("remoteWebEnabled", true),
+                remoteWebEnabled = obj.optBoolean("remoteWebEnabled", false),
                 remoteWebPort = obj.optInt("remoteWebPort", 8080),
                 remoteWebRequirePin = obj.optBoolean("remoteWebRequirePin", true),
                 autoUpdateEnabled = obj.optBoolean("autoUpdateEnabled", true),
@@ -94,7 +147,22 @@ class SettingsStore(context: Context) {
         }.getOrDefault(AppSettings())
     }
 
+    private fun saveSecrets(haToken: String, haRefreshToken: String, alarmPin: String, adminPin: String) {
+        securePrefs.edit()
+            .putString(KEY_HA_TOKEN, haToken.trim())
+            .putString(KEY_HA_REFRESH_TOKEN, haRefreshToken.trim())
+            .putString(KEY_ALARM_PIN, alarmPin.ifBlank { "1234" })
+            .putString(KEY_ADMIN_PIN, adminPin.ifBlank { "1234" })
+            .apply()
+    }
+
     fun saveSettings(settings: AppSettings) {
+        saveSecrets(settings.haToken, settings.haRefreshToken, settings.alarmPin, settings.adminPin)
+        val obj = buildPublicSettingsJson(settings)
+        prefs.edit().putString(KEY_SETTINGS, obj.toString()).apply()
+    }
+
+    private fun buildPublicSettingsJson(settings: AppSettings): JSONObject {
         val modesArr = JSONArray().apply {
             settings.customModes.forEach { m ->
                 put(
@@ -112,17 +180,16 @@ class SettingsStore(context: Context) {
         val allowedArr = JSONArray().apply {
             settings.allowedEntityIds.forEach { put(it) }
         }
-        val obj = JSONObject().apply {
+        // Uwaga: brak sekretów (haPassword / haToken / haRefreshToken / PIN-y) w jawnym JSON!
+        return JSONObject().apply {
             put("haUrl", settings.haUrl.trim().trimEnd('/'))
             put("haAuthMode", settings.haAuthMode.name)
             put("haUsername", settings.haUsername)
-            put("haPassword", settings.haPassword)
-            put("haToken", settings.haToken.trim())
-            put("haRefreshToken", settings.haRefreshToken.trim())
             put("allowedEntityIds", allowedArr)
             put("demoMode", settings.demoMode)
-            put("alarmPin", settings.alarmPin)
             put("alarmExitDelaySeconds", settings.alarmExitDelaySeconds)
+            put("alarmBeepEnabled", settings.alarmBeepEnabled)
+            put("confirmNightMode", settings.confirmNightMode)
             put("alarmAwayTemperature", settings.alarmAwayTemperature)
             put("alarmNightTemperature", settings.alarmNightTemperature)
             put("alarmTurnOffAllLights", settings.alarmTurnOffAllLights)
@@ -133,10 +200,14 @@ class SettingsStore(context: Context) {
             put("featuredSceneEntityId", settings.featuredSceneEntityId)
             put("featuredWeatherEntityId", settings.featuredWeatherEntityId)
             put("indoorTempEntityId", settings.indoorTempEntityId)
+            put("featuredCameraEntityId", settings.featuredCameraEntityId)
+            put("doorbellEntityId", settings.doorbellEntityId)
+            put("publishBatteryToHa", settings.publishBatteryToHa)
             put("kioskImmersiveMode", settings.kioskImmersiveMode)
             put("kioskAutoStartOnBoot", settings.kioskAutoStartOnBoot)
             put("kioskLockSettingsWithPin", settings.kioskLockSettingsWithPin)
             put("screensaverTimeoutSeconds", settings.screensaverTimeoutSeconds)
+            put("nightClockModeEnabled", settings.nightClockModeEnabled)
             put("dimmedBrightness", settings.dimmedBrightness.toDouble())
             put("activeBrightness", settings.activeBrightness.toDouble())
             put("wakeWithProximity", settings.wakeWithProximity)
@@ -155,90 +226,131 @@ class SettingsStore(context: Context) {
             put("autoUpdateIntervalHours", settings.autoUpdateIntervalHours)
             put("customModes", modesArr)
         }
-        prefs.edit().putString(KEY_SETTINGS, obj.toString()).apply()
+    }
+
+    /**
+     * Eksportuje konfigurację panelu (bez tajnych tokenów i PIN-ów!) jako JSON do kopii zapasowej.
+     */
+    fun exportBackupJson(settings: AppSettings, automations: List<PanelAutomation>): JSONObject {
+        return JSONObject().apply {
+            put("format", "homepanel_backup_v1")
+            put("exportedAt", System.currentTimeMillis())
+            put("settings", buildPublicSettingsJson(settings))
+            put("automations", serializeAutomations(automations))
+        }
+    }
+
+    /**
+     * Importuje konfigurację z pliku kopii zapasowej (zachowując obecne tokeny i PIN-y).
+     */
+    fun importBackupJson(current: AppSettings, backup: JSONObject): Pair<AppSettings, List<PanelAutomation>?> {
+        val sObj = backup.optJSONObject("settings") ?: error("Brak sekcji 'settings' w kopii zapasowej.")
+        val tempPref = buildPublicSettingsJson(current)
+        val keys = sObj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            if (k !in setOf("haToken", "haRefreshToken", "haPassword", "alarmPin", "adminPin")) {
+                tempPref.put(k, sObj.opt(k))
+            }
+        }
+        prefs.edit().putString(KEY_SETTINGS, tempPref.toString()).apply()
+        val restoredSettings = loadSettings().copy(
+            haToken = current.haToken,
+            haRefreshToken = current.haRefreshToken,
+            alarmPin = current.alarmPin,
+            adminPin = current.adminPin
+        )
+        val autosArr = backup.optJSONArray("automations")
+        val restoredAutos = autosArr?.let { parseAutomations(it) }
+        if (restoredAutos != null) {
+            saveAutomations(restoredAutos)
+        }
+        return restoredSettings to restoredAutos
     }
 
     fun loadAutomations(): List<PanelAutomation> {
         val raw = prefs.getString(KEY_AUTOMATIONS, null) ?: return defaultAutomations()
         return runCatching {
-            val arr = JSONArray(raw)
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    val actionsArr = o.optJSONArray("actions") ?: JSONArray()
-                    val actions = buildList {
-                        for (j in 0 until actionsArr.length()) {
-                            val a = actionsArr.getJSONObject(j)
-                            val type = runCatching {
-                                ActionType.valueOf(a.getString("type"))
-                            }.getOrNull() ?: continue
-                            add(
-                                AutomationAction(
-                                    type = type,
-                                    targetEntityId = a.optString("targetEntityId", ""),
-                                    value = a.optString("value", "")
-                                )
-                            )
-                        }
-                    }
-                    val triggerType = runCatching {
-                        TriggerType.valueOf(o.getString("triggerType"))
-                    }.getOrDefault(TriggerType.MANUAL)
+            parseAutomations(JSONArray(raw))
+        }.getOrDefault(defaultAutomations())
+    }
 
+    private fun parseAutomations(arr: JSONArray): List<PanelAutomation> = buildList {
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val actionsArr = o.optJSONArray("actions") ?: JSONArray()
+            val actions = buildList {
+                for (j in 0 until actionsArr.length()) {
+                    val a = actionsArr.getJSONObject(j)
+                    val type = runCatching {
+                        ActionType.valueOf(a.getString("type"))
+                    }.getOrNull() ?: continue
                     add(
-                        PanelAutomation(
-                            id = o.optString("id", "hp_$i"),
-                            name = o.optString("name", "Automatyzacja ${i + 1}"),
-                            enabled = o.optBoolean("enabled", true),
-                            triggerType = triggerType,
-                            triggerTime = o.optString("triggerTime", "22:30"),
-                            triggerEntityId = o.optString("triggerEntityId", ""),
-                            triggerState = o.optString("triggerState", "on"),
-                            conditionAfterHour = if (o.has("conditionAfterHour") && !o.isNull("conditionAfterHour")) o.getInt("conditionAfterHour") else null,
-                            conditionBeforeHour = if (o.has("conditionBeforeHour") && !o.isNull("conditionBeforeHour")) o.getInt("conditionBeforeHour") else null,
-                            actions = actions,
-                            syncedToHomeAssistant = o.optBoolean("syncedToHomeAssistant", false),
-                            lastRunTimestamp = o.optLong("lastRunTimestamp", 0L)
+                        AutomationAction(
+                            type = type,
+                            targetEntityId = a.optString("targetEntityId", ""),
+                            value = a.optString("value", "")
                         )
                     )
                 }
             }
-        }.getOrDefault(defaultAutomations())
+            val triggerType = runCatching {
+                TriggerType.valueOf(o.getString("triggerType"))
+            }.getOrDefault(TriggerType.MANUAL)
+
+            add(
+                PanelAutomation(
+                    id = o.optString("id", "hp_$i"),
+                    name = o.optString("name", "Automatyzacja ${i + 1}"),
+                    enabled = o.optBoolean("enabled", true),
+                    triggerType = triggerType,
+                    triggerTime = o.optString("triggerTime", "22:30"),
+                    triggerEntityId = o.optString("triggerEntityId", ""),
+                    triggerState = o.optString("triggerState", "on"),
+                    conditionAfterHour = if (o.has("conditionAfterHour") && !o.isNull("conditionAfterHour")) o.getInt("conditionAfterHour") else null,
+                    conditionBeforeHour = if (o.has("conditionBeforeHour") && !o.isNull("conditionBeforeHour")) o.getInt("conditionBeforeHour") else null,
+                    actions = actions,
+                    syncedToHomeAssistant = o.optBoolean("syncedToHomeAssistant", false),
+                    lastRunTimestamp = o.optLong("lastRunTimestamp", 0L)
+                )
+            )
+        }
+    }
+
+    private fun serializeAutomations(list: List<PanelAutomation>): JSONArray = JSONArray().apply {
+        list.forEach { auto ->
+            val actionsArr = JSONArray().apply {
+                auto.actions.forEach { a ->
+                    put(
+                        JSONObject().apply {
+                            put("type", a.type.name)
+                            put("targetEntityId", a.targetEntityId)
+                            put("value", a.value)
+                        }
+                    )
+                }
+            }
+            put(
+                JSONObject().apply {
+                    put("id", auto.id)
+                    put("name", auto.name)
+                    put("enabled", auto.enabled)
+                    put("triggerType", auto.triggerType.name)
+                    put("triggerTime", auto.triggerTime)
+                    put("triggerEntityId", auto.triggerEntityId)
+                    put("triggerState", auto.triggerState)
+                    if (auto.conditionAfterHour != null) put("conditionAfterHour", auto.conditionAfterHour)
+                    if (auto.conditionBeforeHour != null) put("conditionBeforeHour", auto.conditionBeforeHour)
+                    put("actions", actionsArr)
+                    put("syncedToHomeAssistant", auto.syncedToHomeAssistant)
+                    put("lastRunTimestamp", auto.lastRunTimestamp)
+                }
+            )
+        }
     }
 
     fun saveAutomations(list: List<PanelAutomation>) {
-        val arr = JSONArray().apply {
-            list.forEach { auto ->
-                val actionsArr = JSONArray().apply {
-                    auto.actions.forEach { a ->
-                        put(
-                            JSONObject().apply {
-                                put("type", a.type.name)
-                                put("targetEntityId", a.targetEntityId)
-                                put("value", a.value)
-                            }
-                        )
-                    }
-                }
-                put(
-                    JSONObject().apply {
-                        put("id", auto.id)
-                        put("name", auto.name)
-                        put("enabled", auto.enabled)
-                        put("triggerType", auto.triggerType.name)
-                        put("triggerTime", auto.triggerTime)
-                        put("triggerEntityId", auto.triggerEntityId)
-                        put("triggerState", auto.triggerState)
-                        if (auto.conditionAfterHour != null) put("conditionAfterHour", auto.conditionAfterHour)
-                        if (auto.conditionBeforeHour != null) put("conditionBeforeHour", auto.conditionBeforeHour)
-                        put("actions", actionsArr)
-                        put("syncedToHomeAssistant", auto.syncedToHomeAssistant)
-                        put("lastRunTimestamp", auto.lastRunTimestamp)
-                    }
-                )
-            }
-        }
-        prefs.edit().putString(KEY_AUTOMATIONS, arr.toString()).apply()
+        prefs.edit().putString(KEY_AUTOMATIONS, serializeAutomations(list).toString()).apply()
     }
 
     fun saveAlarmState(state: AlarmState, mode: HomeMode) {
@@ -259,11 +371,27 @@ class SettingsStore(context: Context) {
     }
 
     companion object {
+        private const val TAG = "SettingsStore"
         private const val PREFS_NAME = "home_panel_prefs"
+        private const val SECURE_PREFS_NAME = "home_panel_secure_prefs"
         private const val KEY_SETTINGS = "settings_json"
         private const val KEY_AUTOMATIONS = "automations_json"
         private const val KEY_ALARM_STATE = "alarm_state"
         private const val KEY_HOME_MODE = "home_mode"
+        private const val KEY_HA_TOKEN = "ha_token"
+        private const val KEY_HA_REFRESH_TOKEN = "ha_refresh_token"
+        private const val KEY_ALARM_PIN = "alarm_pin"
+        private const val KEY_ADMIN_PIN = "admin_pin"
+
+        /**
+         * Porównanie PIN-ów w stałym czasie (ochrona przed atakami timingowymi).
+         */
+        fun constantTimeEquals(a: String, b: String): Boolean {
+            return MessageDigest.isEqual(
+                a.toByteArray(Charsets.UTF_8),
+                b.toByteArray(Charsets.UTF_8)
+            )
+        }
 
         fun defaultAutomations(): List<PanelAutomation> = listOf(
             PanelAutomation(

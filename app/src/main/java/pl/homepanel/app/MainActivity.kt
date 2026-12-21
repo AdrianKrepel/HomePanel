@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.os.VibrationEffect
@@ -18,9 +19,6 @@ import android.view.MotionEvent
 import android.view.PixelCopy
 import android.view.View
 import android.view.WindowManager
-import java.io.ByteArrayOutputStream
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
@@ -82,15 +80,23 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import pl.homepanel.app.data.AlarmState
 import pl.homepanel.app.data.ConnectionStatus
+import pl.homepanel.app.data.HomeMode
 import pl.homepanel.app.data.NavTab
 import pl.homepanel.app.kiosk.HomePanelDeviceAdminReceiver
 import pl.homepanel.app.kiosk.KeepAliveService
+import pl.homepanel.app.remote.RemoteWebHtml
 import pl.homepanel.app.remote.RemoteWebServer
+import pl.homepanel.app.sensors.PresenceConfig
 import pl.homepanel.app.sensors.PresenceDetector
 import pl.homepanel.app.ui.components.AmbientWallpaper
+import pl.homepanel.app.ui.components.CameraFullscreenOverlay
+import pl.homepanel.app.ui.components.HistoryChartDialog
 import pl.homepanel.app.ui.screens.DashboardScreen
 import pl.homepanel.app.ui.screens.DevicesScreen
 import pl.homepanel.app.ui.screens.MoreSettingsScreen
@@ -99,8 +105,11 @@ import pl.homepanel.app.ui.screens.SecurityScreen
 import pl.homepanel.app.ui.screens.WeatherFullscreenOverlay
 import pl.homepanel.app.ui.theme.HomePanelTheme
 import pl.homepanel.app.ui.theme.PanelColors
+import java.io.ByteArrayOutputStream
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class MainActivity : ComponentActivity() {
 
@@ -108,45 +117,58 @@ class MainActivity : ComponentActivity() {
     private lateinit var presenceDetector: PresenceDetector
     private var remoteWebServer: RemoteWebServer? = null
     private var activeWebPort: Int = -1
+
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val captureThread = HandlerThread("HomePanelCapture").apply { start() }
+    private val captureHandler = Handler(captureThread.looper)
+
+    @Volatile
+    private var cachedJpeg: ByteArray? = null
+    @Volatile
+    private var cachedJpegTimeMs: Long = 0L
 
     private val cameraPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            presenceDetector.start(this, viewModel.settings.value)
+            presenceDetector.start(this, buildPresenceConfig())
         }
+    }
+
+    private fun buildPresenceConfig(): PresenceConfig {
+        val s = viewModel.settings.value
+        return PresenceConfig(
+            wakeWithProximity = s.wakeWithProximity,
+            wakeWithLightSensor = s.wakeWithLightSensor,
+            wakeWithCameraMotion = s.wakeWithCameraMotion,
+            wakeWithAccelerometer = s.wakeWithAccelerometer,
+            cameraSensitivity = s.cameraSensitivity
+        )
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Zawsze włączony ekran i widoczność nad blokadą (kiosk ścienny)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setShowWhenLocked(true)
         setTurnScreenOn(true)
 
-        // Usługa utrzymująca ciągłą pracę w tle na Android 10
         runCatching {
-            ContextCompat.startForegroundService(
-                this,
-                Intent(this, KeepAliveService::class.java)
-            )
+            ContextCompat.startForegroundService(this, Intent(this, KeepAliveService::class.java))
         }
 
-        // Przechwycenie przycisku Wstecz — zamiast wychodzić z pulpitu, wraca na ekran główny
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (viewModel.selectedTab.value != NavTab.HOME) {
-                    viewModel.selectTab(NavTab.HOME)
+                when {
+                    viewModel.activeCameraEntityId.value != null -> viewModel.closeCameraPreview()
+                    viewModel.historyModal.value != null -> viewModel.closeEntityHistory()
+                    viewModel.selectedTab.value != NavTab.HOME -> viewModel.selectTab(NavTab.HOME)
                 }
             }
         })
 
-        // Opcjonalny Lock Task Mode (jeśli użytkownik nada Device Owner przez ADB)
         enableLockTaskIfAllowed()
 
-        // Detektor obecności z czujników tabletu + przedniej kamery
         presenceDetector = PresenceDetector(this) { reason ->
             runOnUiThread {
                 viewModel.onPresenceDetectedFromSensor(reason)
@@ -155,20 +177,47 @@ class MainActivity : ComponentActivity() {
         }
 
         lifecycleScope.launch {
-            presenceDetector.status.collectLatest { st ->
-                viewModel.updateSensorStatus(st)
-            }
+            presenceDetector.status.collectLatest { st -> viewModel.updateSensorStatus(st) }
+        }
+
+        // Rozdzielone strumienie distinctUntilChanged -> brak przeładowywania kamery przy klikaniu kafelków!
+        lifecycleScope.launch {
+            viewModel.settings
+                .map {
+                    PresenceConfig(
+                        it.wakeWithProximity,
+                        it.wakeWithLightSensor,
+                        it.wakeWithCameraMotion,
+                        it.wakeWithAccelerometer,
+                        it.cameraSensitivity
+                    )
+                }
+                .distinctUntilChanged()
+                .collectLatest { cfg -> presenceDetector.updateConfig(cfg) }
         }
 
         lifecycleScope.launch {
-            viewModel.settings.collectLatest { settings ->
-                if (settings.kioskImmersiveMode) applyImmersiveFullscreen()
-                presenceDetector.updateSettings(settings)
-                if (!viewModel.isDimmed.value) {
-                    applyBrightness(settings.activeBrightness)
+            viewModel.automations
+                .map { list -> list.any { it.enabled && it.triggerType == pl.homepanel.app.data.TriggerType.PRESENCE_DETECTED } }
+                .distinctUntilChanged()
+                .collectLatest { needed -> presenceDetector.setNeedsPresenceWhileAwake(needed) }
+        }
+
+        lifecycleScope.launch {
+            viewModel.settings
+                .map { it.kioskImmersiveMode to it.activeBrightness }
+                .distinctUntilChanged()
+                .collectLatest { (immersive, bright) ->
+                    if (immersive) applyImmersiveFullscreen()
+                    if (!viewModel.isDimmed.value) applyBrightness(bright)
                 }
-                syncRemoteWebServer(settings.remoteWebEnabled, settings.remoteWebPort)
-            }
+        }
+
+        lifecycleScope.launch {
+            viewModel.settings
+                .map { it.remoteWebEnabled to it.remoteWebPort }
+                .distinctUntilChanged()
+                .collectLatest { (enabled, port) -> syncRemoteWebServer(enabled, port) }
         }
 
         lifecycleScope.launch {
@@ -183,13 +232,9 @@ class MainActivity : ComponentActivity() {
             HomePanelTheme {
                 HomePanelRoot(
                     viewModel = viewModel,
-                    onRequestCameraPermission = {
-                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-                    },
+                    onRequestCameraPermission = { cameraPermissionLauncher.launch(Manifest.permission.CAMERA) },
                     onOpenHomeChooser = { openHomeLauncherChooser() },
-                    onOpenAndroidSettings = {
-                        startActivity(Intent(Settings.ACTION_SETTINGS))
-                    },
+                    onOpenAndroidSettings = { startActivity(Intent(Settings.ACTION_SETTINGS)) },
                     onVibrateSos = { vibrateAlert() }
                 )
             }
@@ -198,11 +243,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (viewModel.settings.value.kioskImmersiveMode) {
-            applyImmersiveFullscreen()
-        }
+        if (viewModel.settings.value.kioskImmersiveMode) applyImmersiveFullscreen()
         viewModel.refreshUpdaterPermissions()
-        presenceDetector.start(this, viewModel.settings.value)
+        presenceDetector.start(this, buildPresenceConfig())
     }
 
     override fun onPause() {
@@ -213,6 +256,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         remoteWebServer?.stop()
         remoteWebServer = null
+        captureThread.quitSafely()
         presenceDetector.release()
         super.onDestroy()
     }
@@ -235,6 +279,7 @@ class MainActivity : ComponentActivity() {
                 override fun getSettings() = viewModel.settings.value
                 override fun getVisibleEntities() = viewModel.visibleEntities()
                 override fun getWeather() = viewModel.currentWeather()
+                override fun getTabletHealth() = viewModel.tabletHealth.value
                 override fun getHomeMode() = viewModel.homeMode.value
                 override fun getAlarmState() = viewModel.alarmState.value
                 override fun getArmCountdown() = viewModel.armCountdown.value
@@ -242,7 +287,7 @@ class MainActivity : ComponentActivity() {
                 override fun getAutomations() = viewModel.automations.value
                 override fun isDimmed() = viewModel.isDimmed.value
 
-                override fun onAction(json: org.json.JSONObject): String {
+                override fun onAction(json: JSONObject): String {
                     var message = ""
                     val latch = CountDownLatch(1)
                     mainHandler.post {
@@ -254,6 +299,13 @@ class MainActivity : ComponentActivity() {
                 }
 
                 override fun captureScreenJpeg(): ByteArray? {
+                    // Cache 450ms: wiele kart przeglądarki współdzieli jeden zrzut!
+                    val now = System.currentTimeMillis()
+                    val existing = cachedJpeg
+                    if (existing != null && now - cachedJpegTimeMs < 450L) {
+                        return existing
+                    }
+
                     val decor = window.decorView
                     val srcW = decor.width
                     val srcH = decor.height
@@ -261,39 +313,36 @@ class MainActivity : ComponentActivity() {
 
                     var result: ByteArray? = null
                     val latch = CountDownLatch(1)
-                    mainHandler.post {
-                        runCatching {
-                            val rawBitmap = Bitmap.createBitmap(srcW, srcH, Bitmap.Config.ARGB_8888)
-                            PixelCopy.request(
-                                window,
-                                rawBitmap,
-                                { copyResult ->
-                                    if (copyResult == PixelCopy.SUCCESS) {
-                                        runCatching {
-                                            val maxW = 960
-                                            val target = if (srcW > maxW) {
-                                                val scale = maxW.toFloat() / srcW
-                                                Bitmap.createScaledBitmap(
-                                                    rawBitmap,
-                                                    maxW,
-                                                    (srcH * scale).toInt(),
-                                                    true
-                                                )
-                                            } else rawBitmap
-                                            val baos = ByteArrayOutputStream()
-                                            target.compress(Bitmap.CompressFormat.JPEG, 68, baos)
-                                            result = baos.toByteArray()
-                                            if (target !== rawBitmap) target.recycle()
-                                        }
+                    // Kompresja JPEG wykonywana w wątku w tle `captureHandler` -> zero zacięć UI!
+                    runCatching {
+                        val rawBitmap = Bitmap.createBitmap(srcW, srcH, Bitmap.Config.ARGB_8888)
+                        PixelCopy.request(
+                            window,
+                            rawBitmap,
+                            { copyResult ->
+                                if (copyResult == PixelCopy.SUCCESS) {
+                                    runCatching {
+                                        val maxW = 960
+                                        val target = if (srcW > maxW) {
+                                            val scale = maxW.toFloat() / srcW
+                                            Bitmap.createScaledBitmap(rawBitmap, maxW, (srcH * scale).toInt(), true)
+                                        } else rawBitmap
+                                        val baos = ByteArrayOutputStream()
+                                        target.compress(Bitmap.CompressFormat.JPEG, 65, baos)
+                                        val bytes = baos.toByteArray()
+                                        result = bytes
+                                        cachedJpeg = bytes
+                                        cachedJpegTimeMs = System.currentTimeMillis()
+                                        if (target !== rawBitmap) target.recycle()
                                     }
-                                    rawBitmap.recycle()
-                                    latch.countDown()
-                                },
-                                mainHandler
-                            )
-                        }.onFailure {
-                            latch.countDown()
-                        }
+                                }
+                                rawBitmap.recycle()
+                                latch.countDown()
+                            },
+                            captureHandler
+                        )
+                    }.onFailure {
+                        latch.countDown()
                     }
                     latch.await(2, TimeUnit.SECONDS)
                     return result
@@ -316,22 +365,33 @@ class MainActivity : ComponentActivity() {
                     }
                     return true
                 }
+
+                override fun exportBackupJson(): JSONObject = viewModel.exportBackupJson()
+
+                override fun getHtmlPageBytes(): ByteArray = RemoteWebHtml.loadBytes(this@MainActivity)
+
+                override fun importBackupJson(json: JSONObject): String {
+                    var msg = ""
+                    val latch = CountDownLatch(1)
+                    mainHandler.post {
+                        msg = viewModel.importBackupJson(json)
+                        latch.countDown()
+                    }
+                    latch.await(3, TimeUnit.SECONDS)
+                    return msg
+                }
             }
         ).also { it.start() }
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
-        if (ev?.action == MotionEvent.ACTION_DOWN) {
-            viewModel.registerUserActivity()
-        }
+        if (ev?.action == MotionEvent.ACTION_DOWN) viewModel.registerUserActivity()
         return super.dispatchTouchEvent(ev)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && viewModel.settings.value.kioskImmersiveMode) {
-            applyImmersiveFullscreen()
-        }
+        if (hasFocus && viewModel.settings.value.kioskImmersiveMode) applyImmersiveFullscreen()
     }
 
     private fun applyBrightness(value: Float) {
@@ -353,16 +413,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openHomeLauncherChooser() {
-        runCatching {
-            val intent = Intent(Settings.ACTION_HOME_SETTINGS)
-            startActivity(intent)
-        }.onFailure {
-            val fallback = Intent(Intent.ACTION_MAIN).apply {
-                addCategory(Intent.CATEGORY_HOME)
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        runCatching { startActivity(Intent(Settings.ACTION_HOME_SETTINGS)) }
+            .onFailure {
+                startActivity(Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_HOME)
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                })
             }
-            startActivity(fallback)
-        }
     }
 
     private fun enableLockTaskIfAllowed() {
@@ -382,9 +439,7 @@ class MainActivity : ComponentActivity() {
             val v = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 v.vibrate(VibrationEffect.createOneShot(450, VibrationEffect.DEFAULT_AMPLITUDE))
-            } else {
-                v.vibrate(450)
-            }
+            } else v.vibrate(450)
         }
     }
 }
@@ -408,6 +463,7 @@ private fun HomePanelRoot(
     val dailyForecast by viewModel.dailyForecast.collectAsState()
     val isAdminUnlocked by viewModel.isAdminUnlocked.collectAsState()
     val updateState by viewModel.updateState.collectAsState()
+    val tabletHealth by viewModel.tabletHealth.collectAsState()
     val connectionStatus by viewModel.connectionStatus.collectAsState()
     val connectionError by viewModel.connectionError.collectAsState()
     val homeMode by viewModel.homeMode.collectAsState()
@@ -415,6 +471,8 @@ private fun HomePanelRoot(
     val armCountdown by viewModel.armCountdown.collectAsState()
     val automations by viewModel.automations.collectAsState()
     val sensorStatus by viewModel.sensorStatus.collectAsState()
+    val activeCameraId by viewModel.activeCameraEntityId.collectAsState()
+    val historyModal by viewModel.historyModal.collectAsState()
     val activityLog by viewModel.activityLog.collectAsState()
     val toastMessage by viewModel.toastMessage.collectAsState()
     val lastInteractionMs by viewModel.lastInteractionMs.collectAsState()
@@ -422,8 +480,8 @@ private fun HomePanelRoot(
 
     var showSosDialog by remember { mutableStateOf(false) }
     var showWeatherFullscreen by remember { mutableStateOf(false) }
+    var showNightConfirmDialog by remember { mutableStateOf(false) }
 
-    // Automatyczne przyciemnienie po bezczynności (wygaszacz wybudzany czujnikami)
     LaunchedEffect(lastInteractionMs, settings.screensaverTimeoutSeconds, alarmState) {
         if (alarmState == AlarmState.TRIGGERED) {
             viewModel.setScreenDimmed(false)
@@ -434,7 +492,6 @@ private fun HomePanelRoot(
         viewModel.setScreenDimmed(true)
     }
 
-    // Automatyczne chowanie powiadomienia toast
     LaunchedEffect(toastMessage) {
         if (toastMessage != null) {
             delay(3200L)
@@ -443,25 +500,22 @@ private fun HomePanelRoot(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // Bogate ciemne tło ambientowe
         AmbientWallpaper()
 
         Row(modifier = Modifier.fillMaxSize()) {
-            // === LEWY PASEK NAWIGACJI (jak na zdjęciu) ===
             SidebarRail(
                 selectedTab = selectedTab,
                 alarmState = alarmState,
+                updateAvailable = updateState.availableUpdate != null,
                 onSelectTab = { viewModel.selectTab(it) }
             )
 
-            // === GŁÓWNA PRZESTRZEŃ ROBOCZA ===
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
                     .padding(start = 16.dp, end = 22.dp, top = 16.dp, bottom = 14.dp)
             ) {
-                // Górny pasek: dyskretny status HA + przycisk SOS
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -485,11 +539,7 @@ private fun HomePanelRoot(
                                 .clip(CircleShape)
                                 .background(dotColor)
                         )
-                        Text(
-                            text = connectionStatus.label,
-                            color = PanelColors.TextMuted,
-                            fontSize = 11.sp
-                        )
+                        Text(connectionStatus.label, color = PanelColors.TextMuted, fontSize = 11.sp)
                         if (alarmState != AlarmState.DISARMED) {
                             Box(
                                 modifier = Modifier
@@ -502,11 +552,7 @@ private fun HomePanelRoot(
                                     .padding(horizontal = 8.dp, vertical = 2.dp)
                             ) {
                                 Text(
-                                    text = if (alarmState == AlarmState.ARMING) {
-                                        "Uzbrajanie: $armCountdown s"
-                                    } else {
-                                        alarmState.label
-                                    },
+                                    text = if (alarmState == AlarmState.ARMING) "Uzbrajanie: $armCountdown s" else alarmState.label,
                                     color = Color.White,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium
@@ -515,47 +561,36 @@ private fun HomePanelRoot(
                         }
                     }
 
-                    // Przycisk SOS (pomarańczowa pigułka w prawym górnym rogu)
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(20.dp))
-                            .background(
-                                Brush.horizontalGradient(
-                                    listOf(PanelColors.SosOrange, PanelColors.SosOrangeBright)
-                                )
-                            )
+                            .background(Brush.horizontalGradient(listOf(PanelColors.SosOrange, PanelColors.SosOrangeBright)))
                             .clickable { showSosDialog = true }
                             .padding(horizontal = 24.dp, vertical = 7.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = "SOS",
-                            color = Color.White,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 0.8.sp
-                        )
+                        Text("SOS", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.8.sp)
                     }
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // Zawartość wybranej zakładki
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                ) {
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     when (selectedTab) {
                         NavTab.HOME -> DashboardScreen(
                             settings = settings,
                             entities = visibleEntities,
                             weather = viewModel.currentWeather(),
+                            tabletHealth = tabletHealth,
                             homeMode = homeMode,
                             alarmState = alarmState,
                             automations = automations,
                             sensorStatus = sensorStatus,
-                            onSelectHomeMode = { viewModel.setHomeMode(it) },
+                            onSelectHomeMode = { mode ->
+                                if (mode == HomeMode.NIGHT && settings.confirmNightMode) {
+                                    showNightConfirmDialog = true
+                                } else viewModel.setHomeMode(mode)
+                            },
                             onToggleCustomMode = { viewModel.toggleCustomMode(it) },
                             onUpdateCustomMode = { viewModel.updateCustomMode(it) },
                             onOpenDevicesFilter = { viewModel.openDevicesWithFilter(it) },
@@ -563,9 +598,15 @@ private fun HomePanelRoot(
                             onOpenSecurity = { viewModel.selectTab(NavTab.SECURITY) },
                             onToggleEntity = { viewModel.toggleEntity(it) },
                             onSetCoverPosition = { id, pos -> viewModel.setCoverPosition(id, pos) },
-                            onSetLightBrightness = { id, pct -> viewModel.setLightBrightness(id, pct) },
+                            onStopCover = { viewModel.stopCover(it) },
+                            onSetLightBrightness = { id, pct, k -> viewModel.setLightBrightness(id, pct, k) },
                             onActivateScene = { viewModel.activateScene(it) },
                             onSetClimateTemperature = { id, t -> viewModel.setClimateTemperature(id, t) },
+                            onMediaPlayPause = { viewModel.mediaPlayPause(it) },
+                            onMediaNext = { viewModel.mediaNext(it) },
+                            onMediaPrevious = { viewModel.mediaPrevious(it) },
+                            onOpenCamera = { viewModel.openCameraPreview(it) },
+                            onOpenHistory = { viewModel.openEntityHistory(it) },
                             onToggleAutomation = { viewModel.toggleAutomationEnabled(it) },
                             onRunAutomation = { viewModel.runAutomation(it) },
                             onOpenWeatherFullscreen = {
@@ -581,7 +622,7 @@ private fun HomePanelRoot(
                             countdown = armCountdown,
                             activityLog = activityLog,
                             onArmAway = { viewModel.startArmingAway() },
-                            onArmNight = { viewModel.setHomeMode(pl.homepanel.app.data.HomeMode.NIGHT) },
+                            onArmNight = { viewModel.setHomeMode(HomeMode.NIGHT) },
                             onCancelArming = { viewModel.cancelArming() },
                             onDisarmWithPin = { viewModel.disarmWithPin(it) }
                         )
@@ -591,9 +632,16 @@ private fun HomePanelRoot(
                             selectedFilter = deviceFilter,
                             onSelectFilter = { viewModel.setDeviceFilter(it) },
                             onToggleEntity = { viewModel.toggleEntity(it) },
-                            onSetLightBrightness = { id, pct -> viewModel.setLightBrightness(id, pct) },
+                            onSetLightBrightness = { id, pct, k -> viewModel.setLightBrightness(id, pct, k) },
                             onSetCoverPosition = { id, pos -> viewModel.setCoverPosition(id, pos) },
+                            onStopCover = { viewModel.stopCover(it) },
                             onSetClimateTemperature = { id, t -> viewModel.setClimateTemperature(id, t) },
+                            onMediaPlayPause = { viewModel.mediaPlayPause(it) },
+                            onMediaNext = { viewModel.mediaNext(it) },
+                            onMediaPrevious = { viewModel.mediaPrevious(it) },
+                            onMediaSetVolume = { id, v -> viewModel.mediaSetVolume(id, v) },
+                            onOpenCamera = { viewModel.openCameraPreview(it) },
+                            onOpenHistory = { viewModel.openEntityHistory(it) },
                             onTurnOffAllLights = { viewModel.turnOffAllLights() },
                             onCloseAllCovers = { viewModel.closeAllCovers() },
                             onOpenAllCovers = { viewModel.openAllCovers() }
@@ -621,6 +669,7 @@ private fun HomePanelRoot(
                                 MoreSettingsScreen(
                                     settings = settings,
                                     allEntities = allEntities,
+                                    tabletHealth = tabletHealth,
                                     connectionStatus = connectionStatus,
                                     connectionError = connectionError,
                                     sensorStatus = sensorStatus,
@@ -651,14 +700,11 @@ private fun HomePanelRoot(
             }
         }
 
-        // Pływający toast
         AnimatedVisibility(
             visible = toastMessage != null,
             enter = fadeIn(),
             exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 26.dp)
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 26.dp)
         ) {
             Box(
                 modifier = Modifier
@@ -667,20 +713,11 @@ private fun HomePanelRoot(
                     .border(1.dp, PanelColors.AmberAccent.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
                     .padding(horizontal = 20.dp, vertical = 10.dp)
             ) {
-                Text(
-                    text = toastMessage.orEmpty(),
-                    color = PanelColors.TextPrimary,
-                    fontSize = 13.sp
-                )
+                Text(toastMessage.orEmpty(), color = PanelColors.TextPrimary, fontSize = 13.sp)
             }
         }
 
-        // Pełnoekranowa prognoza pogody na najbliższe dni
-        AnimatedVisibility(
-            visible = showWeatherFullscreen,
-            enter = fadeIn(),
-            exit = fadeOut()
-        ) {
+        AnimatedVisibility(visible = showWeatherFullscreen, enter = fadeIn(), exit = fadeOut()) {
             WeatherFullscreenOverlay(
                 weather = viewModel.currentWeather(),
                 forecast = dailyForecast,
@@ -688,30 +725,72 @@ private fun HomePanelRoot(
             )
         }
 
-        // Wygaszacz ekranu (wybudzany dotykiem lub dowolnym czujnikiem obecności)
-        AnimatedVisibility(
-            visible = isDimmed,
-            enter = fadeIn(),
-            exit = fadeOut()
-        ) {
+        AnimatedVisibility(visible = activeCameraId != null, enter = fadeIn(), exit = fadeOut()) {
+            val camId = activeCameraId.orEmpty()
+            CameraFullscreenOverlay(
+                cameraEntityId = camId,
+                cameraTitle = allEntities[camId]?.friendlyName ?: "Podgląd kamery",
+                isDemoMode = settings.demoMode,
+                fetchSnapshot = { id -> viewModel.fetchCameraSnapshotBytes(id) },
+                onDismiss = { viewModel.closeCameraPreview() }
+            )
+        }
+
+        AnimatedVisibility(visible = isDimmed, enter = fadeIn(), exit = fadeOut()) {
             ScreensaverOverlay(
+                nightClockMode = settings.nightClockModeEnabled,
                 onWake = { viewModel.registerUserActivity() }
             )
         }
     }
 
-    // Dialog potwierdzenia SOS
+    historyModal?.let { hm ->
+        HistoryChartDialog(
+            title = hm.title,
+            unit = hm.unit,
+            points = hm.points,
+            onDismiss = { viewModel.closeEntityHistory() }
+        )
+    }
+
+    if (showNightConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showNightConfirmDialog = false },
+            containerColor = Color(0xFF1D2026),
+            title = { Text("Włączyć tryb Noc?", color = PanelColors.TextPrimary) },
+            text = {
+                Text(
+                    "Spowoduje to wyłączenie wszystkich świateł oraz ustawienie temperatury nocnej (${settings.alarmNightTemperature}°C).",
+                    color = PanelColors.TextSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showNightConfirmDialog = false
+                        viewModel.setHomeMode(HomeMode.NIGHT)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = PanelColors.VioletStart)
+                ) {
+                    Text("Włącz Noc", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNightConfirmDialog = false }) {
+                    Text("Anuluj", color = PanelColors.TextSecondary)
+                }
+            }
+        )
+    }
+
     if (showSosDialog) {
         AlertDialog(
             onDismissRequest = { showSosDialog = false },
             containerColor = Color(0xFF1F1616),
-            title = {
-                Text("Uruchomić alarm SOS?", color = PanelColors.Danger, fontWeight = FontWeight.Bold)
-            },
+            title = { Text("Uruchomić alarm SOS?", color = PanelColors.Danger, fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "Spowoduje to natychmiastowe włączenie stanu alarmowego oraz wysłanie " +
-                        "powiadomienia do Home Assistant.\nKontakt: ${settings.sosContactName} (${settings.sosContactPhone})",
+                    "Spowoduje to natychmiastowe włączenie stanu alarmowego oraz wysłanie powiadomienia do Home Assistant.\nKontakt: ${settings.sosContactName} (${settings.sosContactPhone})",
                     color = PanelColors.TextPrimary
                 )
             },
@@ -741,6 +820,7 @@ private fun HomePanelRoot(
 private fun SidebarRail(
     selectedTab: NavTab,
     alarmState: AlarmState,
+    updateAvailable: Boolean,
     onSelectTab: (NavTab) -> Unit
 ) {
     Column(
@@ -752,37 +832,17 @@ private fun SidebarRail(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceEvenly
     ) {
+        SidebarItem(Icons.Outlined.Dashboard, NavTab.HOME.label, selectedTab == NavTab.HOME) { onSelectTab(NavTab.HOME) }
         SidebarItem(
-            icon = Icons.Outlined.Dashboard,
-            label = NavTab.HOME.label,
-            selected = selectedTab == NavTab.HOME,
-            onClick = { onSelectTab(NavTab.HOME) }
-        )
+            Icons.Outlined.Shield, NavTab.SECURITY.label, selectedTab == NavTab.SECURITY,
+            badgeColor = if (alarmState != AlarmState.DISARMED) PanelColors.Danger else null
+        ) { onSelectTab(NavTab.SECURITY) }
+        SidebarItem(Icons.Outlined.Devices, NavTab.DEVICES.label, selectedTab == NavTab.DEVICES) { onSelectTab(NavTab.DEVICES) }
+        SidebarItem(Icons.Outlined.Movie, NavTab.SCENES.label, selectedTab == NavTab.SCENES) { onSelectTab(NavTab.SCENES) }
         SidebarItem(
-            icon = Icons.Outlined.Shield,
-            label = NavTab.SECURITY.label,
-            selected = selectedTab == NavTab.SECURITY,
-            badgeColor = if (alarmState != AlarmState.DISARMED) PanelColors.Danger else null,
-            onClick = { onSelectTab(NavTab.SECURITY) }
-        )
-        SidebarItem(
-            icon = Icons.Outlined.Devices,
-            label = NavTab.DEVICES.label,
-            selected = selectedTab == NavTab.DEVICES,
-            onClick = { onSelectTab(NavTab.DEVICES) }
-        )
-        SidebarItem(
-            icon = Icons.Outlined.Movie,
-            label = NavTab.SCENES.label,
-            selected = selectedTab == NavTab.SCENES,
-            onClick = { onSelectTab(NavTab.SCENES) }
-        )
-        SidebarItem(
-            icon = Icons.Outlined.GridView,
-            label = NavTab.MORE.label,
-            selected = selectedTab == NavTab.MORE,
-            onClick = { onSelectTab(NavTab.MORE) }
-        )
+            Icons.Outlined.GridView, NavTab.MORE.label, selectedTab == NavTab.MORE,
+            badgeColor = if (updateAvailable) PanelColors.AmberAccent else null
+        ) { onSelectTab(NavTab.MORE) }
     }
 }
 
@@ -804,12 +864,7 @@ private fun SidebarItem(
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
         Box {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = tint,
-                modifier = Modifier.size(28.dp)
-            )
+            Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(28.dp))
             if (badgeColor != null) {
                 Box(
                     modifier = Modifier
@@ -838,10 +893,7 @@ private fun AdminPinGateScreen(
     var pinInput by remember { mutableStateOf("") }
     var pinError by remember { mutableStateOf(false) }
 
-    Box(
-        modifier = Modifier.fillMaxSize(),
-        contentAlignment = Alignment.Center
-    ) {
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(
             modifier = Modifier
                 .width(380.dp)
@@ -859,29 +911,16 @@ private fun AdminPinGateScreen(
                     .background(PanelColors.AmberAccent.copy(alpha = 0.16f)),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.Lock,
-                    contentDescription = null,
-                    tint = PanelColors.AmberAccent,
-                    modifier = Modifier.size(30.dp)
-                )
+                Icon(Icons.Outlined.Lock, null, tint = PanelColors.AmberAccent, modifier = Modifier.size(30.dp))
             }
-
+            Text("Dostęp administratora", color = PanelColors.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
             Text(
-                text = "Dostęp administratora",
-                color = PanelColors.TextPrimary,
-                fontSize = 20.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-            Text(
-                text = if (pinError) "Nieprawidłowy kod PIN!" else "Wpisz PIN, aby otworzyć „Więcej”",
+                if (pinError) "Nieprawidłowy kod PIN!" else "Wpisz PIN administratora, aby otworzyć „Więcej”",
                 color = if (pinError) PanelColors.Danger else PanelColors.TextSecondary,
                 fontSize = 13.sp
             )
-
             Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                 repeat(4) { idx ->
-                    val filled = idx < pinInput.length
                     Box(
                         modifier = Modifier
                             .size(16.dp)
@@ -889,41 +928,27 @@ private fun AdminPinGateScreen(
                             .background(
                                 when {
                                     pinError -> PanelColors.Danger
-                                    filled -> PanelColors.AmberAccent
+                                    idx < pinInput.length -> PanelColors.AmberAccent
                                     else -> Color(0x33FFFFFF)
                                 }
                             )
                     )
                 }
             }
-
-            val rows = listOf(
-                listOf("1", "2", "3"),
-                listOf("4", "5", "6"),
-                listOf("7", "8", "9"),
-                listOf("DEL", "0", "OK")
-            )
-            Column(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
+            val rows = listOf(listOf("1", "2", "3"), listOf("4", "5", "6"), listOf("7", "8", "9"), listOf("DEL", "0", "OK"))
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 rows.forEach { row ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         row.forEach { key ->
-                            val isOk = key == "OK"
-                            val isDel = key == "DEL"
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(54.dp)
                                     .clip(RoundedCornerShape(14.dp))
                                     .background(
-                                        when {
-                                            isOk -> PanelColors.Success.copy(alpha = 0.88f)
-                                            isDel -> Color(0xFF2B2F39)
+                                        when (key) {
+                                            "OK" -> PanelColors.Success.copy(alpha = 0.88f)
+                                            "DEL" -> Color(0xFF2B2F39)
                                             else -> Color(0xCC242730)
                                         }
                                     )
@@ -933,8 +958,7 @@ private fun AdminPinGateScreen(
                                         when (key) {
                                             "DEL" -> if (pinInput.isNotEmpty()) pinInput = pinInput.dropLast(1)
                                             "OK" -> {
-                                                val ok = onUnlockWithPin(pinInput)
-                                                if (!ok) {
+                                                if (!onUnlockWithPin(pinInput)) {
                                                     pinError = true
                                                     pinInput = ""
                                                 }
@@ -944,9 +968,9 @@ private fun AdminPinGateScreen(
                                     },
                                 contentAlignment = Alignment.Center
                             ) {
-                                when {
-                                    isDel -> Icon(Icons.Outlined.Backspace, null, tint = Color.White)
-                                    isOk -> Icon(Icons.Outlined.Check, null, tint = Color.Black)
+                                when (key) {
+                                    "DEL" -> Icon(Icons.Outlined.Backspace, null, tint = Color.White)
+                                    "OK" -> Icon(Icons.Outlined.Check, null, tint = Color.Black)
                                     else -> Text(key, color = PanelColors.TextPrimary, fontSize = 22.sp)
                                 }
                             }
@@ -954,22 +978,30 @@ private fun AdminPinGateScreen(
                     }
                 }
             }
-
-            TextButton(onClick = onCancel) {
-                Text("Wróć na pulpit", color = PanelColors.TextSecondary)
-            }
+            TextButton(onClick = onCancel) { Text("Wróć na pulpit", color = PanelColors.TextSecondary) }
         }
     }
 }
 
 @Composable
-private fun ScreensaverOverlay(onWake: () -> Unit) {
-    var timeText by remember { mutableStateOf(LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))) }
+private fun ScreensaverOverlay(
+    nightClockMode: Boolean,
+    onWake: () -> Unit
+) {
+    var now by remember { mutableStateOf(LocalTime.now()) }
     LaunchedEffect(Unit) {
         while (true) {
-            timeText = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))
-            delay(10_000L)
+            now = LocalTime.now()
+            val delayToNextMin = ((60 - now.second) * 1000L).coerceAtLeast(1000L)
+            delay(delayToNextMin)
         }
+    }
+
+    val isNightHour = now.hour >= 22 || now.hour < 6
+    val clockColor = if (nightClockMode && isNightHour) {
+        Color(0x66B84A24) // przygaszony czerwono-bursztynowy zegar nocny
+    } else {
+        Color(0x38FFFFFF)
     }
 
     Box(
@@ -985,10 +1017,10 @@ private fun ScreensaverOverlay(onWake: () -> Unit) {
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
-                text = timeText,
-                color = Color(0x38FFFFFF),
-                fontSize = 84.sp,
-                fontWeight = FontWeight.Thin
+                text = now.format(DateTimeFormatter.ofPattern("HH:mm")),
+                color = clockColor,
+                fontSize = 88.sp,
+                fontWeight = FontWeight.Bold
             )
             Text(
                 text = "Dotknij ekran lub podejdź do panelu, aby wybudzić",

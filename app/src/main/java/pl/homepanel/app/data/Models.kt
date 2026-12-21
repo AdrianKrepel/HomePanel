@@ -1,5 +1,6 @@
 package pl.homepanel.app.data
 
+import androidx.compose.runtime.Immutable
 import java.util.UUID
 
 enum class NavTab(val label: String) {
@@ -37,6 +38,10 @@ enum class HaDomain(val prefix: String, val label: String) {
     SWITCH("switch", "Przełączniki"),
     COVER("cover", "Rolety i zasłony"),
     CLIMATE("climate", "Ogrzewanie"),
+    MEDIA_PLAYER("media_player", "Media i audio"),
+    CAMERA("camera", "Kamery"),
+    CALENDAR("calendar", "Kalendarz"),
+    TODO("todo", "Listy zadań"),
     SCENE("scene", "Sceny"),
     AUTOMATION("automation", "Automatyzacje"),
     SENSOR("sensor", "Czujniki"),
@@ -53,15 +58,22 @@ enum class HaDomain(val prefix: String, val label: String) {
     }
 }
 
+@Immutable
 data class HaEntity(
     val entityId: String,
     val state: String,
     val friendlyName: String,
     val domain: HaDomain = HaDomain.fromEntityId(entityId),
     val brightness: Int? = null, // 0..255
+    val colorTempKelvin: Int? = null, // np. 2700..6500
+    val minColorTempKelvin: Int = 2700,
+    val maxColorTempKelvin: Int = 6500,
     val currentPosition: Int? = null, // 0..100 for covers
     val currentTemperature: Double? = null,
     val targetTemperature: Double? = null,
+    val volumeLevel: Float? = null, // 0f..1f for media_player
+    val mediaTitle: String = "",
+    val mediaArtist: String = "",
     val unitOfMeasurement: String = "",
     val area: String = "",
     val icon: String? = null,
@@ -71,20 +83,31 @@ data class HaEntity(
     val isOn: Boolean
         get() = state.equals("on", ignoreCase = true) ||
             state.equals("open", ignoreCase = true) ||
+            state.equals("playing", ignoreCase = true) ||
             state.equals("heat", ignoreCase = true) ||
             state.equals("auto", ignoreCase = true)
 
     val brightnessPercent: Int
         get() = ((brightness ?: if (isOn) 255 else 0) * 100) / 255
+
+    val isEnergySensor: Boolean
+        get() = domain == HaDomain.SENSOR && (
+            unitOfMeasurement.equals("W", ignoreCase = true) ||
+                unitOfMeasurement.equals("kW", ignoreCase = true) ||
+                unitOfMeasurement.equals("kWh", ignoreCase = true)
+            )
 }
 
+@Immutable
 data class WeatherInfo(
     val condition: String = "partlycloudy",
     val temperature: Double = 23.0,
+    val outdoorTemperature: Double? = null,
     val humidity: Int? = 48,
     val description: String = "Częściowe zachmurzenie"
 )
 
+@Immutable
 data class DailyForecast(
     val dateLabel: String, // np. "Pon, 21 gru"
     val condition: String,
@@ -101,11 +124,27 @@ data class DailyForecast(
     val feelsLikeHigh: Double? = null
 )
 
+@Immutable
+data class HistoryPoint(
+    val timestampLabel: String,
+    val value: Double
+)
+
+@Immutable
+data class TabletHealth(
+    val batteryPercent: Int = 100,
+    val isCharging: Boolean = false,
+    val temperatureCelsius: Float = 26.0f,
+    val wifiSsid: String = "—",
+    val wifiRssiDbm: Int? = null
+)
+
 enum class HaAuthMode(val label: String) {
     TOKEN("Token dostępu"),
     LOGIN_PASSWORD("Login i hasło")
 }
 
+@Immutable
 data class CustomModeTile(
     val id: String = UUID.randomUUID().toString(),
     val title: String,
@@ -138,12 +177,14 @@ enum class ActionType(val label: String) {
     ARM_ALARM("Uzbrój alarm")
 }
 
+@Immutable
 data class AutomationAction(
     val type: ActionType,
     val targetEntityId: String = "",
     val value: String = "" // np. temperatura "18.0" lub jasność "80"
 )
 
+@Immutable
 data class PanelAutomation(
     val id: String = "hp_${UUID.randomUUID().toString().take(8)}",
     val name: String,
@@ -159,6 +200,7 @@ data class PanelAutomation(
     val lastRunTimestamp: Long = 0L
 )
 
+@Immutable
 data class SensorStatus(
     val hasProximitySensor: Boolean = false,
     val hasLightSensor: Boolean = false,
@@ -172,6 +214,7 @@ data class SensorStatus(
     val isDimmed: Boolean = false
 )
 
+@Immutable
 data class ActivityLogEntry(
     val timestamp: Long = System.currentTimeMillis(),
     val title: String,
@@ -179,17 +222,20 @@ data class ActivityLogEntry(
     val isAlert: Boolean = false
 )
 
+@Immutable
 data class AppSettings(
     val haUrl: String = "http://homeassistant.local:8123",
     val haAuthMode: HaAuthMode = HaAuthMode.TOKEN,
     val haUsername: String = "",
-    val haPassword: String = "",
     val haToken: String = "",
     val haRefreshToken: String = "",
     val allowedEntityIds: Set<String> = emptySet(), // puste = wszystkie dozwolone
     val demoMode: Boolean = true,
     val alarmPin: String = "1234",
+    val adminPin: String = "1234",
     val alarmExitDelaySeconds: Int = 10,
+    val alarmBeepEnabled: Boolean = true,
+    val confirmNightMode: Boolean = true,
     val alarmAwayTemperature: Double = 18.0,
     val alarmNightTemperature: Double = 19.5,
     val alarmTurnOffAllLights: Boolean = true,
@@ -200,25 +246,29 @@ data class AppSettings(
     val featuredSceneEntityId: String = "scene.wieczorny_relaks",
     val featuredWeatherEntityId: String = "weather.dom",
     val indoorTempEntityId: String = "sensor.temperatura_salon",
+    val featuredCameraEntityId: String = "camera.wejscie",
+    val doorbellEntityId: String = "binary_sensor.dzwonek",
+    val publishBatteryToHa: Boolean = true,
     val kioskImmersiveMode: Boolean = true,
     val kioskAutoStartOnBoot: Boolean = true,
     val kioskLockSettingsWithPin: Boolean = true,
     val screensaverTimeoutSeconds: Int = 60,
+    val nightClockModeEnabled: Boolean = true,
     val dimmedBrightness: Float = 0.02f,
     val activeBrightness: Float = 0.90f,
     val wakeWithProximity: Boolean = true,
     val wakeWithLightSensor: Boolean = true,
     val wakeWithCameraMotion: Boolean = false,
     val wakeWithAccelerometer: Boolean = false,
-    val cameraSensitivity: Float = 18f, // próg różnicy luminancji (niżej = bardziej czuła)
+    val cameraSensitivity: Float = 18f,
     val sosContactName: String = "Domownik / Ochrona",
     val sosContactPhone: String = "112",
-    val remoteWebEnabled: Boolean = true,
+    val remoteWebEnabled: Boolean = false, // bezpieczny domyślny stan: wyłączony do czasu aktywacji
     val remoteWebPort: Int = 8080,
     val remoteWebRequirePin: Boolean = true,
     val autoUpdateEnabled: Boolean = true,
     val autoUpdateSilentIfDeviceOwner: Boolean = true,
-    val autoUpdateFeedUrl: String = "", // URL do version.json LUB "user/repo" GitHub
+    val autoUpdateFeedUrl: String = "",
     val autoUpdateIntervalHours: Int = 6,
     val customModes: List<CustomModeTile> = defaultCustomModes()
 ) {

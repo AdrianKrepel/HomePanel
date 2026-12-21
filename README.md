@@ -73,7 +73,21 @@ Natywna aplikacja Android (Kotlin + Jetpack Compose) zaprojektowana jako **ciąg
 
 ## Jak uruchomić Auto-Updater krok po kroku
 
-### Opcja 1: GitHub Releases (zalecana — wszystko automatyczne)
+### Najszybciej: jednym skryptem `./scripts/publish-release.sh`
+
+1. Pierwsza konfiguracja (tworzy stały klucz `~/homepanel.jks`, kopiuje/ustawia 4 sekrety GitHub, ustawia `origin` i publikuje pierwszy tag `v1.0.0`):
+   ```bash
+   cd /Users/adrian/.gemini/antigravity/scratch/HomePanel
+   ./scripts/publish-release.sh --setup
+   ```
+   *(Jeśli masz zainstalowane i zalogowane `gh` CLI, skrypt sam doda wszystkie 4 sekrety na GitHubie; w przeciwnym razie skopiuje base64 do schowka i wypisze link do formularza sekretów.)*
+2. Każda kolejna aktualizacja (`v1.0.1`, `v1.0.2`, ...):
+   ```bash
+   ./scripts/publish-release.sh -m "Opis zmian"
+   ```
+   Skrypt automatycznie podbija tag, robi commit, wysyła `main` i tag na GitHuba, a GitHub Actions buduje podpisane APK (R8 + `shrinkResources`) oraz `version.json` z sumą **SHA-256** i publikuje **GitHub Release**.
+
+### Opcja 1 (ręczna): GitHub Releases (zalecana — wszystko automatyczne)
 
 1. **Utwórz klucz podpisu (jednorazowo)** — wszystkie aktualizacje *muszą* być podpisane tym samym kluczem:
    ```bash

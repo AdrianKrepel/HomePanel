@@ -18,16 +18,25 @@ import androidx.lifecycle.LifecycleOwner
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import pl.homepanel.app.data.AppSettings
 import pl.homepanel.app.data.SensorStatus
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.sqrt
 
+data class PresenceConfig(
+    val wakeWithProximity: Boolean = true,
+    val wakeWithLightSensor: Boolean = true,
+    val wakeWithCameraMotion: Boolean = false,
+    val wakeWithAccelerometer: Boolean = false,
+    val cameraSensitivity: Float = 18f
+)
+
 /**
- * Monitoruje czujniki tabletu (zbliżeniowy, światła, akcelerometr oraz przednią kamerę)
- * w celu automatycznego wybudzania ekranu po wykryciu obecności przed panelem.
+ * Zoptymalizowany detektor obecności:
+ *  - Reużywa bufory ByteArray / IntArray (brak alokacji w każdej klatce -> mniejsze obciążenie GC)
+ *  - Ogranicza aktualizacje StateFlow do UI do maks. 1× na 1.5 s
+ *  - Pomija analizę obrazu gdy ekran jest już wybudzony (chyba że aktywna automatyzacja wymaga obecności)
  */
 class PresenceDetector(
     private val context: Context,
@@ -41,14 +50,27 @@ class PresenceDetector(
 
     private var cameraProvider: ProcessCameraProvider? = null
     private var cameraExecutor: ExecutorService? = null
-    private var previousLumaSample: IntArray? = null
-    private var lastCameraCheckMs: Long = 0L
 
+    // Reużywalne bufory dla analizy klatki kamery
+    private var reusableFrameBytes = ByteArray(0)
+    private var previousLumaSample = IntArray(0)
+    private var currentLumaSample = IntArray(0)
+    private var hasPreviousSample = false
+
+    private var lastCameraCheckMs: Long = 0L
+    private var lastStatusPublishMs: Long = 0L
     private var lastLightValue: Float? = null
+    private var lastProximityValue: Float? = null
+    private var lastMotionScore: Float = 0f
     private var lastAccelMagnitude: Float? = null
     private var lastWakeEmitMs: Long = 0L
 
-    private var currentSettings: AppSettings = AppSettings()
+    @Volatile
+    private var isDimmed: Boolean = false
+    @Volatile
+    private var needsPresenceWhileAwake: Boolean = false
+
+    private var currentConfig: PresenceConfig = PresenceConfig()
     private var lifecycleOwner: LifecycleOwner? = null
     private var cameraActive: Boolean = false
 
@@ -75,43 +97,47 @@ class PresenceDetector(
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    fun start(owner: LifecycleOwner, settings: AppSettings) {
+    fun start(owner: LifecycleOwner, config: PresenceConfig) {
         lifecycleOwner = owner
-        currentSettings = settings
+        currentConfig = config
         unregisterSensors()
 
-        if (settings.wakeWithProximity && proximitySensor != null) {
+        if (config.wakeWithProximity && proximitySensor != null) {
             sensorManager.registerListener(this, proximitySensor, SensorManager.SENSOR_DELAY_NORMAL)
         }
-        if (settings.wakeWithLightSensor && lightSensor != null) {
+        if (config.wakeWithLightSensor && lightSensor != null) {
             sensorManager.registerListener(this, lightSensor, SensorManager.SENSOR_DELAY_NORMAL)
         }
-        if (settings.wakeWithAccelerometer && accelerometer != null) {
+        if (config.wakeWithAccelerometer && accelerometer != null) {
             sensorManager.registerListener(this, accelerometer, SensorManager.SENSOR_DELAY_UI)
         }
 
-        _status.value = _status.value.copy(
-            cameraPermissionGranted = hasCameraPermission()
-        )
+        _status.value = _status.value.copy(cameraPermissionGranted = hasCameraPermission())
 
-        if (settings.wakeWithCameraMotion && hasFrontCamera && hasCameraPermission()) {
+        if (config.wakeWithCameraMotion && hasFrontCamera && hasCameraPermission()) {
             startCameraMotionDetection(owner)
         } else {
             stopCameraMotionDetection()
         }
     }
 
-    fun updateSettings(settings: AppSettings) {
+    fun updateConfig(config: PresenceConfig) {
+        if (config == currentConfig) return
         val owner = lifecycleOwner
         if (owner != null) {
-            start(owner, settings)
+            start(owner, config)
         } else {
-            currentSettings = settings
+            currentConfig = config
         }
     }
 
     fun setDimmed(dimmed: Boolean) {
+        isDimmed = dimmed
         _status.value = _status.value.copy(isDimmed = dimmed)
+    }
+
+    fun setNeedsPresenceWhileAwake(needed: Boolean) {
+        needsPresenceWhileAwake = needed
     }
 
     fun stop() {
@@ -123,12 +149,25 @@ class PresenceDetector(
         runCatching { sensorManager.unregisterListener(this) }
     }
 
+    private fun publishStatusThrottled(force: Boolean = false, wakeReason: String? = null) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastStatusPublishMs < 1500L) return
+        lastStatusPublishMs = now
+        val cur = _status.value
+        _status.value = cur.copy(
+            lastLightLux = lastLightValue,
+            lastProximityCm = lastProximityValue,
+            lastMotionScore = lastMotionScore,
+            lastWakeReason = wakeReason ?: cur.lastWakeReason,
+            isDimmed = isDimmed
+        )
+    }
+
     private fun emitWake(reason: String) {
         val now = System.currentTimeMillis()
-        // Anty-flood: min. 1.5s przerwy między zdarzeniami wybudzenia
         if (now - lastWakeEmitMs < 1500L) return
         lastWakeEmitMs = now
-        _status.value = _status.value.copy(lastWakeReason = reason)
+        publishStatusThrottled(force = true, wakeReason = reason)
         onPresenceDetected(reason)
     }
 
@@ -138,7 +177,8 @@ class PresenceDetector(
             Sensor.TYPE_PROXIMITY -> {
                 val distance = event.values[0]
                 val maxRange = proximitySensor?.maximumRange ?: 5f
-                _status.value = _status.value.copy(lastProximityCm = distance)
+                lastProximityValue = distance
+                publishStatusThrottled()
                 if (distance < maxRange && distance <= 5f) {
                     emitWake("Czujnik zbliżeniowy (${String.format("%.1f", distance)} cm)")
                 }
@@ -148,10 +188,9 @@ class PresenceDetector(
                 val lux = event.values[0]
                 val prev = lastLightValue
                 lastLightValue = lux
-                _status.value = _status.value.copy(lastLightLux = lux)
+                publishStatusThrottled()
                 if (prev != null) {
                     val diff = abs(lux - prev)
-                    // Wykrycie machnięcia ręką (cień) lub zapalenia światła w pokoju
                     if (diff > 25f || (prev > 8f && diff / prev > 0.45f)) {
                         emitWake("Zmiana oświetlenia (${lux.toInt()} lx)")
                     }
@@ -192,9 +231,7 @@ class PresenceDetector(
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
 
-                analysis.setAnalyzer(executor) { image ->
-                    analyzeFrame(image)
-                }
+                analysis.setAnalyzer(executor) { image -> analyzeFrame(image) }
 
                 val selector = if (provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA)) {
                     CameraSelector.DEFAULT_FRONT_CAMERA
@@ -207,56 +244,67 @@ class PresenceDetector(
                 cameraActive = true
                 Log.i(TAG, "Wykrywanie ruchu przednią kamerą aktywne")
             }.onFailure { e ->
-                Log.w(TAG, "Nie udało się uruchomić kamery do wykrywania obecności: ${e.message}")
+                Log.w(TAG, "Nie udało się uruchomić kamery: ${e.message}")
                 cameraActive = false
             }
         }, ContextCompat.getMainExecutor(context))
     }
 
     private fun stopCameraMotionDetection() {
-        runCatching {
-            cameraProvider?.unbindAll()
-        }
+        runCatching { cameraProvider?.unbindAll() }
         cameraActive = false
-        previousLumaSample = null
+        hasPreviousSample = false
     }
 
     private fun analyzeFrame(image: ImageProxy) {
         try {
+            // Jeśli ekran świeci i żadna automatyzacja nie wymaga obecności — oszczędzamy CPU/baterię!
+            if (!isDimmed && !needsPresenceWhileAwake) return
+
             val now = System.currentTimeMillis()
-            // Analiza co ~250ms dla niskiego obciążenia CPU tabletu
-            if (now - lastCameraCheckMs < 250L) return
+            if (now - lastCameraCheckMs < 300L) return
             lastCameraCheckMs = now
 
-            val plane = image.planes[0]
-            val buffer = plane.buffer
-            val data = ByteArray(buffer.remaining())
-            buffer.get(data)
+            val buffer = image.planes[0].buffer
+            val remaining = buffer.remaining()
+            if (reusableFrameBytes.size < remaining) {
+                reusableFrameBytes = ByteArray(remaining)
+            }
+            buffer.get(reusableFrameBytes, 0, remaining)
 
-            val step = maxOf(1, data.size / 120)
-            val sampleSize = (data.size + step - 1) / step
-            val sample = IntArray(sampleSize)
+            val step = maxOf(1, remaining / 120)
+            val sampleSize = (remaining + step - 1) / step
+            if (currentLumaSample.size != sampleSize) {
+                currentLumaSample = IntArray(sampleSize)
+                previousLumaSample = IntArray(sampleSize)
+                hasPreviousSample = false
+            }
+
             var idx = 0
             var i = 0
-            while (i < data.size && idx < sampleSize) {
-                sample[idx++] = data[i].toInt() and 0xFF
+            while (i < remaining && idx < sampleSize) {
+                currentLumaSample[idx++] = reusableFrameBytes[i].toInt() and 0xFF
                 i += step
             }
 
-            val prev = previousLumaSample
-            previousLumaSample = sample
-            if (prev != null && prev.size == sample.size) {
+            if (hasPreviousSample) {
                 var diffSum = 0L
-                for (k in sample.indices) {
-                    diffSum += abs(sample[k] - prev[k])
+                for (k in 0 until idx) {
+                    diffSum += abs(currentLumaSample[k] - previousLumaSample[k])
                 }
-                val avgDiff = diffSum.toFloat() / sample.size
-                _status.value = _status.value.copy(lastMotionScore = avgDiff)
-
-                if (avgDiff >= currentSettings.cameraSensitivity) {
+                val avgDiff = diffSum.toFloat() / maxOf(1, idx)
+                lastMotionScore = avgDiff
+                publishStatusThrottled()
+                if (avgDiff >= currentConfig.cameraSensitivity) {
                     emitWake("Ruch przed kamerą (wynik ${avgDiff.toInt()})")
                 }
             }
+
+            // Zamiana buforów bez alokacji pamięci
+            val tmp = previousLumaSample
+            previousLumaSample = currentLumaSample
+            currentLumaSample = tmp
+            hasPreviousSample = true
         } catch (t: Throwable) {
             Log.w(TAG, "Błąd analizy klatki: ${t.message}")
         } finally {

@@ -15,15 +15,18 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import pl.homepanel.app.data.HomeAssistantClient
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 data class UpdateInfo(
     val versionCode: Int,
     val versionName: String,
     val apkUrl: String,
+    val sha256: String = "",
     val changelog: String = ""
 )
 
@@ -41,15 +44,11 @@ data class UpdateState(
 )
 
 /**
- * Moduł automatycznej aktualizacji aplikacji HomePanel dla Android 10 (API 29+).
- *
- * Obsługuje 2 źródła:
- *  - URL do pliku `version.json` (`{"versionCode":2,"versionName":"1.0.1","apkUrl":"...","changelog":"..."}`)
- *  - Skrót repozytorium GitHub `użytkownik/repo` lub pełny URL `https://api.github.com/repos/.../releases/latest`
- *
- * Obsługuje 2 tryby instalacji:
- *  - Cicha instalacja (`PackageInstaller.Session`), gdy tablet ma aktywny Device Owner
- *  - Standardowe okno instalatora Android (`FileProvider` + `ACTION_VIEW`)
+ * Utwardzony moduł automatycznej aktualizacji dla Android 10+:
+ *  - Wymusza HTTPS dla źródeł spoza sieci prywatnej (LAN/RFC1918)
+ *  - Weryfikuje sumę kontrolną SHA-256 (jeśli podana w version.json)
+ *  - Weryfikuje zgodność certyfikatu podpisu APK przed uruchomieniem instalacji
+ *  - Sprząta stare pobrane pliki APK z katalogu cache
  */
 class AutoUpdater(private val context: Context) {
 
@@ -62,17 +61,18 @@ class AutoUpdater(private val context: Context) {
 
     fun currentVersionInfo(): Pair<Int, String> {
         return runCatching {
-            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.packageManager.getPackageInfo(
-                    context.packageName,
-                    PackageManager.PackageInfoFlags.of(0)
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                context.packageManager.getPackageInfo(context.packageName, 0)
-            }
+            val info = getPackageInfoCompat(context.packageName, 0)
             info.longVersionCode.toInt() to (info.versionName ?: "1.0.0")
         }.getOrDefault(1 to "1.0.0")
+    }
+
+    fun cleanupOldApks() {
+        runCatching {
+            val dir = File(context.cacheDir, "updates")
+            if (dir.exists()) {
+                dir.listFiles()?.filter { it.name.endsWith(".apk") }?.forEach { it.delete() }
+            }
+        }
     }
 
     fun isDeviceOwner(): Boolean {
@@ -83,9 +83,7 @@ class AutoUpdater(private val context: Context) {
     }
 
     fun canInstallPackages(): Boolean {
-        return runCatching {
-            context.packageManager.canRequestPackageInstalls()
-        }.getOrDefault(false)
+        return runCatching { context.packageManager.canRequestPackageInstalls() }.getOrDefault(false)
     }
 
     fun openUnknownSourcesSettings() {
@@ -101,13 +99,19 @@ class AutoUpdater(private val context: Context) {
     suspend fun checkForUpdate(rawFeedUrl: String): Result<UpdateInfo?> = withContext(Dispatchers.IO) {
         runCatching {
             val feed = rawFeedUrl.trim()
-            if (feed.isEmpty()) error("Podaj adres version.json lub repozytorium GitHub (np. jan/HomePanel).")
+            if (feed.isEmpty()) error("Podaj adres version.json lub repozytorium GitHub (np. AdrianKrepel/HomePanel).")
 
             val (curCode, _) = currentVersionInfo()
             val candidate = when {
                 isGithubShorthand(feed) -> fetchFromGithubReleases("https://api.github.com/repos/$feed/releases/latest")
-                feed.contains("api.github.com/repos/") -> fetchFromGithubReleases(feed)
-                else -> fetchFromVersionJson(feed)
+                feed.contains("api.github.com/repos/") -> {
+                    ensureSafeUrl(feed)
+                    fetchFromGithubReleases(feed)
+                }
+                else -> {
+                    ensureSafeUrl(feed)
+                    fetchFromVersionJson(feed)
+                }
             }
 
             if (candidate != null && candidate.versionCode > curCode) candidate else null
@@ -120,7 +124,16 @@ class AutoUpdater(private val context: Context) {
             input.matches(Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"))
     }
 
+    private fun ensureSafeUrl(url: String) {
+        val isHttps = url.startsWith("https://", ignoreCase = true)
+        val isHttpLan = url.startsWith("http://", ignoreCase = true) && HomeAssistantClient.isPrivateLanUrl(url)
+        if (!isHttps && !isHttpLan) {
+            error("Dla bezpieczeństwa aktualizacje spoza sieci lokalnej muszą używać HTTPS.")
+        }
+    }
+
     private fun fetchFromVersionJson(url: String): UpdateInfo? {
+        ensureSafeUrl(url)
         val req = Request.Builder()
             .url(url)
             .header("Accept", "application/json")
@@ -128,14 +141,15 @@ class AutoUpdater(private val context: Context) {
             .build()
         return client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) error("HTTP ${resp.code}: nie można pobrać $url")
-            val body = resp.body?.string().orEmpty()
-            val obj = JSONObject(body)
+            val obj = JSONObject(resp.body?.string().orEmpty())
             val apkUrl = obj.optString("apkUrl").trim()
             if (apkUrl.isEmpty()) error("Brak pola 'apkUrl' w pliku version.json")
+            ensureSafeUrl(apkUrl)
             UpdateInfo(
                 versionCode = obj.optInt("versionCode", 0),
                 versionName = obj.optString("versionName", "nowa"),
                 apkUrl = apkUrl,
+                sha256 = obj.optString("sha256", "").trim().lowercase(),
                 changelog = obj.optString("changelog", "")
             )
         }
@@ -160,19 +174,16 @@ class AutoUpdater(private val context: Context) {
                 val a = assets.optJSONObject(i) ?: continue
                 val name = a.optString("name", "")
                 val dl = a.optString("browser_download_url", "")
-                if (name.endsWith(".apk", ignoreCase = true) && apkUrl.isEmpty()) {
-                    apkUrl = dl
-                } else if (name.equals("version.json", ignoreCase = true)) {
-                    versionJsonUrl = dl
-                }
+                if (name.endsWith(".apk", ignoreCase = true) && apkUrl.isEmpty()) apkUrl = dl
+                else if (name.equals("version.json", ignoreCase = true)) versionJsonUrl = dl
             }
 
-            // Jeśli Release ma własny version.json — użyj go (ma dokładny versionCode!)
             if (versionJsonUrl.isNotEmpty()) {
                 return@use fetchFromVersionJson(versionJsonUrl)
             }
 
             if (apkUrl.isEmpty()) error("Brak pliku .apk w najnowszym GitHub Release.")
+            ensureSafeUrl(apkUrl)
             UpdateInfo(
                 versionCode = versionCodeFromTag(tagName),
                 versionName = tagName.ifBlank { "latest" },
@@ -183,12 +194,8 @@ class AutoUpdater(private val context: Context) {
     }
 
     private fun versionCodeFromTag(tag: String): Int {
-        // Konwertuje "1.2.3" -> 10203 (zgodne z build-apk.yml)
         val nums = tag.split(".").map { it.filter { c -> c.isDigit() }.toIntOrNull() ?: 0 }
-        val major = nums.getOrElse(0) { 0 }
-        val minor = nums.getOrElse(1) { 0 }
-        val patch = nums.getOrElse(2) { 0 }
-        return major * 10000 + minor * 100 + patch
+        return nums.getOrElse(0) { 0 } * 10000 + nums.getOrElse(1) { 0 } * 100 + nums.getOrElse(2) { 0 }
     }
 
     suspend fun downloadApk(
@@ -196,9 +203,10 @@ class AutoUpdater(private val context: Context) {
         onProgress: (Int) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
+            ensureSafeUrl(update.apkUrl)
+            cleanupOldApks()
             val dir = File(context.cacheDir, "updates").apply { mkdirs() }
             val outFile = File(dir, "homepanel-${update.versionCode}.apk")
-            if (outFile.exists()) outFile.delete()
 
             val req = Request.Builder()
                 .url(update.apkUrl)
@@ -231,8 +239,71 @@ class AutoUpdater(private val context: Context) {
                     }
                 }
             }
+
+            // Weryfikacja sumy SHA-256 (jeśli udostępniona w version.json)
+            if (update.sha256.isNotBlank()) {
+                val actual = sha256Hex(outFile)
+                if (!actual.equals(update.sha256, ignoreCase = true)) {
+                    outFile.delete()
+                    error("Suma SHA-256 pobranego APK nie zgadza się! Plik został usunięty.")
+                }
+            }
+
+            // Weryfikacja zgodności podpisu APK przed uruchomieniem instalacji
+            verifySigningCertMatches(outFile)
+
             onProgress(100)
             outFile
+        }
+    }
+
+    private fun verifySigningCertMatches(apkFile: File) {
+        val flag = PackageManager.GET_SIGNING_CERTIFICATES
+        val installedInfo = getPackageInfoCompat(context.packageName, flag)
+        val archiveInfo = getArchivePackageInfoCompat(apkFile.absolutePath, flag)
+            ?: error("Pobrany plik nie jest poprawnym pakietem APK.")
+
+        if (archiveInfo.packageName != context.packageName) {
+            apkFile.delete()
+            error("Pobrany APK ma inną nazwę pakietu (${archiveInfo.packageName}).")
+        }
+
+        val curSigs = installedInfo.signingInfo?.apkContentsSigners?.map { it.toCharsString() }?.toSet().orEmpty()
+        val newSigs = archiveInfo.signingInfo?.apkContentsSigners?.map { it.toCharsString() }?.toSet().orEmpty()
+        if (curSigs.isNotEmpty() && newSigs.isNotEmpty() && curSigs != newSigs) {
+            apkFile.delete()
+            error("Podpis nowego APK nie zgadza się z zainstalowaną aplikacją (użyj tego samego keystore!).")
+        }
+    }
+
+    private fun sha256Hex(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(16 * 1024)
+            while (true) {
+                val r = input.read(buf)
+                if (r <= 0) break
+                md.update(buf, 0, r)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getPackageInfoCompat(pkg: String, flags: Int): android.content.pm.PackageInfo {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.packageManager.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(flags.toLong()))
+        } else {
+            context.packageManager.getPackageInfo(pkg, flags)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getArchivePackageInfoCompat(path: String, flags: Int): android.content.pm.PackageInfo? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.packageManager.getPackageArchiveInfo(path, PackageManager.PackageInfoFlags.of(flags.toLong()))
+        } else {
+            context.packageManager.getPackageArchiveInfo(path, flags)
         }
     }
 
@@ -253,11 +324,7 @@ class AutoUpdater(private val context: Context) {
     }
 
     private fun launchStandardInstaller(apkFile: File) {
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            apkFile
-        )
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -272,9 +339,7 @@ class AutoUpdater(private val context: Context) {
         val session = installer.openSession(sessionId)
 
         session.openWrite("homepanel_update.apk", 0, apkFile.length()).use { out ->
-            FileInputStream(apkFile).use { input ->
-                input.copyTo(out)
-            }
+            FileInputStream(apkFile).use { input -> input.copyTo(out) }
             session.fsync(out)
         }
 
