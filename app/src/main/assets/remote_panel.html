@@ -60,6 +60,7 @@
   </div>
   <div class="tabs">
     <button class="btn active" id="tab-control" data-view="control">Panel sterowania</button>
+    <button class="btn" id="tab-layout" data-view="layout">Wygląd pulpitu</button>
     <button class="btn" id="tab-screen" data-view="screen">Ekran tabletu na żywo</button>
     <button class="btn" data-act="wake">Wybudź ekran</button>
     <button class="btn" data-act="dim">Wygaszacz</button>
@@ -69,6 +70,8 @@
 </header>
 
 <main id="view-control"></main>
+
+<main id="view-layout" class="hidden"></main>
 
 <main id="view-screen" class="hidden">
   <div class="card" style="text-align:center">
@@ -97,6 +100,18 @@ let currentView = 'control';
 let requirePin = true;
 let screenTimer = null;
 let stateTimer = null;
+let latestLayout = null;
+let latestEditMode = false;
+
+const WIDGET_LABELS = {
+  clock:'Zegar i pogoda',
+  counters:'Liczniki urządzeń',
+  home_mode:'Tryb Domu',
+  custom_modes:'Tryby własne (2×2)',
+  cover:'Zasłony / Rolety',
+  scenes:'Sceny',
+  dimmer:'Ściemniacz'
+};
 
 function toast(msg){
   const t = document.getElementById('toast');
@@ -157,13 +172,17 @@ function startLoops(){
 function switchView(v){
   currentView = v;
   document.getElementById('view-control').classList.toggle('hidden', v!=='control');
+  document.getElementById('view-layout').classList.toggle('hidden', v!=='layout');
   document.getElementById('view-screen').classList.toggle('hidden', v!=='screen');
   document.getElementById('tab-control').classList.toggle('active', v==='control');
+  document.getElementById('tab-layout').classList.toggle('active', v==='layout');
   document.getElementById('tab-screen').classList.toggle('active', v==='screen');
   clearInterval(screenTimer);
   if(v==='screen'){
     refreshScreen();
     screenTimer = setInterval(refreshScreen, 1000);
+  } else if(v==='layout'){
+    refreshState().then(()=>renderLayoutEditor());
   } else {
     refreshState();
   }
@@ -241,11 +260,126 @@ async function refreshState(){
   const r = await fetch('/api/state', {credentials:'same-origin'});
   if(!r.ok) return false;
   const s = await r.json();
+  latestLayout = s.dashboardLayout || latestLayout;
+  latestEditMode = !!s.isLayoutEditMode;
   const pill = document.getElementById('alarm-pill');
   pill.textContent = s.alarmStateLabel;
   pill.className = 'badge ' + (s.alarmState==='DISARMED' ? 'ok' : '');
-  renderControl(s);
+  if(currentView==='control') renderControl(s);
   return true;
+}
+
+function renderLayoutEditor(){
+  const root = document.getElementById('view-layout');
+  if(!latestLayout){
+    root.innerHTML = '<div class="card">Brak danych układu pulpitu — odśwież stronę.</div>';
+    return;
+  }
+  const L = latestLayout;
+  root.innerHTML = `
+    <div class="card">
+      <div class="title">
+        <span>Globalne ustawienia pulpitu na tablecie</span>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn ${latestEditMode?'active':''}" id="le-toggle-tablet">${latestEditMode?'Wyłącz tryb edycji na tablecie':'Włącz tryb edycji na tablecie'}</button>
+          <button class="btn" id="le-reset">Przywróć domyślny</button>
+          <button class="btn active" id="le-save">Zapisz na tablecie</button>
+        </div>
+      </div>
+      <div class="grid3">
+        <div>
+          <label style="font-size:12px;color:#a7abb5">Szerokość Kol. 1: <strong id="lbl-c1">${Math.round(L.col1Weight*100)}%</strong></label>
+          <input type="range" id="le-c1" min="18" max="55" value="${Math.round(L.col1Weight*100)}">
+        </div>
+        <div>
+          <label style="font-size:12px;color:#a7abb5">Szerokość Kol. 2: <strong id="lbl-c2">${Math.round(L.col2Weight*100)}%</strong></label>
+          <input type="range" id="le-c2" min="18" max="55" value="${Math.round(L.col2Weight*100)}">
+        </div>
+        <div>
+          <label style="font-size:12px;color:#a7abb5">Szerokość Kol. 3: <strong id="lbl-c3">${Math.round(L.col3Weight*100)}%</strong></label>
+          <input type="range" id="le-c3" min="18" max="55" value="${Math.round(L.col3Weight*100)}">
+        </div>
+        <div>
+          <label style="font-size:12px;color:#a7abb5">Odstęp między kartami: <strong id="lbl-gap">${L.cardGapDp} dp</strong></label>
+          <input type="range" id="le-gap" min="6" max="28" value="${L.cardGapDp}">
+        </div>
+        <div>
+          <label style="font-size:12px;color:#a7abb5">Zaokrąglenie rogów: <strong id="lbl-rad">${L.cardCornerDp} dp</strong></label>
+          <input type="range" id="le-rad" min="8" max="32" value="${L.cardCornerDp}">
+        </div>
+      </div>
+    </div>
+
+    <div class="grid3">
+      ${L.widgets.map((w, idx)=>`
+        <div class="card" data-widx="${idx}" style="${w.visible?'':'opacity:.55'}">
+          <div class="title">
+            <strong style="color:#f5a623">${esc(WIDGET_LABELS[w.id] || w.id)}</strong>
+            <label style="font-size:12px;color:#fff;cursor:pointer">
+              <input type="checkbox" class="le-vis" data-idx="${idx}" ${w.visible?'checked':''}> Widoczny
+            </label>
+          </div>
+          <div style="display:grid;gap:8px;font-size:12px">
+            <input type="text" class="le-title" data-idx="${idx}" value="${esc(w.title)}" placeholder="Własny tytuł">
+            <input type="text" class="le-sub" data-idx="${idx}" value="${esc(w.subtitle)}" placeholder="Podtytuł / pokój">
+            ${['cover','dimmer','scenes','clock'].includes(w.id) ? `<input type="text" class="le-ent" data-idx="${idx}" value="${esc(w.entityId)}" placeholder="ID encji HA (opcjonalnie)">` : ''}
+            <div class="row">
+              <span style="color:#a7abb5">Kolumna:</span>
+              <select class="le-col" data-idx="${idx}" style="background:#171920;color:#fff;border:1px solid rgba(255,255,255,.18);padding:5px 8px;border-radius:8px">
+                <option value="0" ${w.column===0?'selected':''}>Kolumna 1</option>
+                <option value="1" ${w.column===1?'selected':''}>Kolumna 2</option>
+                <option value="2" ${w.column===2?'selected':''}>Kolumna 3</option>
+              </select>
+              <span style="color:#a7abb5">Kolejność:</span>
+              <input type="number" class="le-ord" data-idx="${idx}" value="${Number(w.order)}" style="width:54px;background:#171920;color:#fff;border:1px solid rgba(255,255,255,.18);padding:4px;border-radius:8px">
+            </div>
+            <div>
+              <label style="color:#a7abb5">Wysokość (rozmiar): <strong>${Number(w.sizeWeight).toFixed(2)}×</strong></label>
+              <input type="range" class="le-h" data-idx="${idx}" min="35" max="220" value="${Math.round(Number(w.sizeWeight)*100)}">
+            </div>
+            <div>
+              <label style="color:#a7abb5">Skala czcionek i ikon: <strong>${Number(w.contentScale).toFixed(2)}×</strong></label>
+              <input type="range" class="le-sc" data-idx="${idx}" min="75" max="145" value="${Math.round(Number(w.contentScale)*100)}">
+            </div>
+          </div>
+        </div>`).join('')}
+    </div>`;
+
+  const bindRange = (id, lblId, suffix, fn) => {
+    const el = document.getElementById(id);
+    el.addEventListener('input', ()=>{ document.getElementById(lblId).textContent = el.value + suffix; fn(Number(el.value)); });
+  };
+  bindRange('le-c1','lbl-c1','%', v=>{ latestLayout.col1Weight = v/100; });
+  bindRange('le-c2','lbl-c2','%', v=>{ latestLayout.col2Weight = v/100; });
+  bindRange('le-c3','lbl-c3','%', v=>{ latestLayout.col3Weight = v/100; });
+  bindRange('le-gap','lbl-gap',' dp', v=>{ latestLayout.cardGapDp = v; });
+  bindRange('le-rad','lbl-rad',' dp', v=>{ latestLayout.cardCornerDp = v; });
+
+  root.querySelectorAll('.le-vis').forEach(el=>el.addEventListener('change', ()=>{ latestLayout.widgets[el.dataset.idx].visible = el.checked; }));
+  root.querySelectorAll('.le-title').forEach(el=>el.addEventListener('input', ()=>{ latestLayout.widgets[el.dataset.idx].title = el.value; }));
+  root.querySelectorAll('.le-sub').forEach(el=>el.addEventListener('input', ()=>{ latestLayout.widgets[el.dataset.idx].subtitle = el.value; }));
+  root.querySelectorAll('.le-ent').forEach(el=>el.addEventListener('input', ()=>{ latestLayout.widgets[el.dataset.idx].entityId = el.value; }));
+  root.querySelectorAll('.le-col').forEach(el=>el.addEventListener('change', ()=>{ latestLayout.widgets[el.dataset.idx].column = Number(el.value); }));
+  root.querySelectorAll('.le-ord').forEach(el=>el.addEventListener('change', ()=>{ latestLayout.widgets[el.dataset.idx].order = Number(el.value); }));
+  root.querySelectorAll('.le-h').forEach(el=>el.addEventListener('input', ()=>{
+    latestLayout.widgets[el.dataset.idx].sizeWeight = Number(el.value)/100;
+    el.previousElementSibling.querySelector('strong').textContent = (Number(el.value)/100).toFixed(2)+'×';
+  }));
+  root.querySelectorAll('.le-sc').forEach(el=>el.addEventListener('input', ()=>{
+    latestLayout.widgets[el.dataset.idx].contentScale = Number(el.value)/100;
+    el.previousElementSibling.querySelector('strong').textContent = (Number(el.value)/100).toFixed(2)+'×';
+  }));
+
+  document.getElementById('le-save').addEventListener('click', ()=>sendAction({type:'update_layout', layout:latestLayout}));
+  document.getElementById('le-reset').addEventListener('click', async ()=>{
+    await sendAction({type:'reset_layout'});
+    renderLayoutEditor();
+  });
+  document.getElementById('le-toggle-tablet').addEventListener('click', async ()=>{
+    latestEditMode = !latestEditMode;
+    await sendAction({type:'set_edit_mode', enabled:latestEditMode});
+    renderLayoutEditor();
+  });
 }
 
 function renderControl(s){

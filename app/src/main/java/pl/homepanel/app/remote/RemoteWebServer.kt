@@ -49,6 +49,7 @@ class RemoteWebServer(
         fun getConnectionStatus(): ConnectionStatus
         fun getAutomations(): List<PanelAutomation>
         fun isDimmed(): Boolean
+        fun isLayoutEditMode(): Boolean
         fun onAction(json: JSONObject): String
         fun captureScreenJpeg(): ByteArray?
         fun dispatchRemoteTap(normX: Float, normY: Float): Boolean
@@ -361,6 +362,8 @@ class RemoteWebServer(
             put("alarmState", alarm.name)
             put("alarmStateLabel", alarmLabel)
             put("isDimmed", provider.isDimmed())
+            put("isLayoutEditMode", provider.isLayoutEditMode())
+            put("dashboardLayout", SettingsStore.serializeDashboardLayout(settings.dashboardLayout))
             put("weatherTemp", weather.temperature)
             put("weatherDescription", weather.description)
             put("batteryPercent", health.batteryPercent)

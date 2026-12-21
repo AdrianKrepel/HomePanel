@@ -142,6 +142,7 @@ class SettingsStore(context: Context) {
                 autoUpdateSilentIfDeviceOwner = obj.optBoolean("autoUpdateSilentIfDeviceOwner", true),
                 autoUpdateFeedUrl = obj.optString("autoUpdateFeedUrl", ""),
                 autoUpdateIntervalHours = obj.optInt("autoUpdateIntervalHours", 6),
+                dashboardLayout = parseDashboardLayout(obj.optJSONObject("dashboardLayout")),
                 customModes = customModes
             )
         }.getOrDefault(AppSettings())
@@ -224,6 +225,7 @@ class SettingsStore(context: Context) {
             put("autoUpdateSilentIfDeviceOwner", settings.autoUpdateSilentIfDeviceOwner)
             put("autoUpdateFeedUrl", settings.autoUpdateFeedUrl.trim())
             put("autoUpdateIntervalHours", settings.autoUpdateIntervalHours)
+            put("dashboardLayout", serializeDashboardLayout(settings.dashboardLayout))
             put("customModes", modesArr)
         }
     }
@@ -390,6 +392,70 @@ class SettingsStore(context: Context) {
             return MessageDigest.isEqual(
                 a.toByteArray(Charsets.UTF_8),
                 b.toByteArray(Charsets.UTF_8)
+            )
+        }
+
+        fun serializeDashboardLayout(layout: DashboardLayoutConfig): JSONObject {
+            val wArr = JSONArray().apply {
+                layout.widgets.forEach { w ->
+                    put(
+                        JSONObject().apply {
+                            put("id", w.id)
+                            put("title", w.title)
+                            put("subtitle", w.subtitle)
+                            put("entityId", w.entityId)
+                            put("column", w.column.coerceIn(0, 2))
+                            put("order", w.order)
+                            put("sizeWeight", w.sizeWeight.toDouble())
+                            put("contentScale", w.contentScale.toDouble())
+                            put("visible", w.visible)
+                        }
+                    )
+                }
+            }
+            return JSONObject().apply {
+                put("col1Weight", layout.col1Weight.toDouble())
+                put("col2Weight", layout.col2Weight.toDouble())
+                put("col3Weight", layout.col3Weight.toDouble())
+                put("cardGapDp", layout.cardGapDp)
+                put("cardCornerDp", layout.cardCornerDp)
+                put("widgets", wArr)
+            }
+        }
+
+        fun parseDashboardLayout(obj: JSONObject?): DashboardLayoutConfig {
+            if (obj == null) return DashboardLayoutConfig()
+            val defaults = DashboardLayoutConfig.defaultWidgets().associateBy { it.id }
+            val parsedMap = LinkedHashMap<String, DashboardWidgetConfig>()
+            val arr = obj.optJSONArray("widgets")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("id").takeIf { it in defaults } ?: continue
+                    val d = defaults.getValue(id)
+                    parsedMap[id] = DashboardWidgetConfig(
+                        id = id,
+                        title = o.optString("title", d.title),
+                        subtitle = o.optString("subtitle", d.subtitle),
+                        entityId = o.optString("entityId", d.entityId),
+                        column = o.optInt("column", d.column).coerceIn(0, 2),
+                        order = o.optInt("order", d.order),
+                        sizeWeight = o.optDouble("sizeWeight", d.sizeWeight.toDouble()).toFloat().coerceIn(0.3f, 2.5f),
+                        contentScale = o.optDouble("contentScale", d.contentScale.toDouble()).toFloat().coerceIn(0.75f, 1.45f),
+                        visible = o.optBoolean("visible", d.visible)
+                    )
+                }
+            }
+            defaults.forEach { (id, def) ->
+                if (id !in parsedMap) parsedMap[id] = def
+            }
+            return DashboardLayoutConfig(
+                col1Weight = obj.optDouble("col1Weight", 0.32).toFloat().coerceIn(0.18f, 0.55f),
+                col2Weight = obj.optDouble("col2Weight", 0.31).toFloat().coerceIn(0.18f, 0.55f),
+                col3Weight = obj.optDouble("col3Weight", 0.37).toFloat().coerceIn(0.18f, 0.55f),
+                cardGapDp = obj.optInt("cardGapDp", 14).coerceIn(6, 28),
+                cardCornerDp = obj.optInt("cardCornerDp", 22).coerceIn(8, 32),
+                widgets = parsedMap.values.toList()
             )
         }
 

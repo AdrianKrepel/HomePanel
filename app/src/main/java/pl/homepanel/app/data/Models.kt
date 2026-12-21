@@ -145,6 +145,65 @@ enum class HaAuthMode(val label: String) {
 }
 
 @Immutable
+data class DashboardWidgetConfig(
+    val id: String,
+    val title: String = "",
+    val subtitle: String = "",
+    val entityId: String = "",
+    val column: Int = 0, // 0, 1, 2
+    val order: Int = 0,
+    val sizeWeight: Float = 1f, // wysokość względem innych widgetów w kolumnie (0.4f..2.5f)
+    val contentScale: Float = 1f, // skala czcionki i ikon (0.75f..1.45f)
+    val visible: Boolean = true
+)
+
+@Immutable
+data class DashboardLayoutConfig(
+    val col1Weight: Float = 0.32f,
+    val col2Weight: Float = 0.31f,
+    val col3Weight: Float = 0.37f,
+    val cardGapDp: Int = 14,
+    val cardCornerDp: Int = 22,
+    val widgets: List<DashboardWidgetConfig> = defaultWidgets()
+) {
+    fun widget(id: String): DashboardWidgetConfig {
+        return widgets.firstOrNull { it.id == id }
+            ?: defaultWidgets().first { it.id == id }
+    }
+
+    companion object {
+        const val WIDGET_CLOCK = "clock"
+        const val WIDGET_COUNTERS = "counters"
+        const val WIDGET_HOME_MODE = "home_mode"
+        const val WIDGET_CUSTOM_MODES = "custom_modes"
+        const val WIDGET_COVER = "cover"
+        const val WIDGET_SCENES = "scenes"
+        const val WIDGET_DIMMER = "dimmer"
+
+        fun defaultLabel(id: String): String = when (id) {
+            WIDGET_CLOCK -> "Zegar i pogoda"
+            WIDGET_COUNTERS -> "Liczniki urządzeń"
+            WIDGET_HOME_MODE -> "Tryb Domu"
+            WIDGET_CUSTOM_MODES -> "Tryby własne (2×2)"
+            WIDGET_COVER -> "Zasłony / Rolety"
+            WIDGET_SCENES -> "Sceny"
+            WIDGET_DIMMER -> "Ściemniacz"
+            else -> id
+        }
+
+        fun defaultWidgets(): List<DashboardWidgetConfig> = listOf(
+            DashboardWidgetConfig(id = WIDGET_CLOCK, title = "", subtitle = "", column = 0, order = 0, sizeWeight = 0.67f, contentScale = 1f),
+            DashboardWidgetConfig(id = WIDGET_COUNTERS, title = "", subtitle = "", column = 0, order = 1, sizeWeight = 0.33f, contentScale = 1f),
+            DashboardWidgetConfig(id = WIDGET_HOME_MODE, title = "Tryb Domu", subtitle = "", column = 1, order = 0, sizeWeight = 0.36f, contentScale = 1f),
+            DashboardWidgetConfig(id = WIDGET_CUSTOM_MODES, title = "", subtitle = "", column = 1, order = 1, sizeWeight = 0.64f, contentScale = 1f),
+            DashboardWidgetConfig(id = WIDGET_COVER, title = "", subtitle = "", column = 2, order = 0, sizeWeight = 0.31f, contentScale = 1f),
+            DashboardWidgetConfig(id = WIDGET_SCENES, title = "Sceny", subtitle = "", column = 2, order = 1, sizeWeight = 0.31f, contentScale = 1f),
+            DashboardWidgetConfig(id = WIDGET_DIMMER, title = "", subtitle = "", column = 2, order = 2, sizeWeight = 0.38f, contentScale = 1f)
+        )
+    }
+}
+
+@Immutable
 data class CustomModeTile(
     val id: String = UUID.randomUUID().toString(),
     val title: String,
@@ -270,6 +329,7 @@ data class AppSettings(
     val autoUpdateSilentIfDeviceOwner: Boolean = true,
     val autoUpdateFeedUrl: String = "",
     val autoUpdateIntervalHours: Int = 6,
+    val dashboardLayout: DashboardLayoutConfig = DashboardLayoutConfig(),
     val customModes: List<CustomModeTile> = defaultCustomModes()
 ) {
     companion object {

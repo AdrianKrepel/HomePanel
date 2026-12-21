@@ -10,12 +10,14 @@ set -euo pipefail
 #   ./scripts/publish-release.sh --bump minor     # podbicie minor (np. 1.0.2 -> 1.1.0)
 #   ./scripts/publish-release.sh --tag v1.2.0     # konkretny tag
 #   ./scripts/publish-release.sh --message "Opis" # opis commita
+#   ./scripts/publish-release.sh --yes            # bez pytań interaktywnych
 # ==============================================================================
 
 DEFAULT_REPO_URL="https://github.com/AdrianKrepel/HomePanel.git"
 KEYSTORE_PATH="${HOME}/homepanel.jks"
 KEY_ALIAS="homepanel"
 DO_SETUP=false
+AUTO_YES=false
 BUMP="patch"
 CUSTOM_TAG=""
 COMMIT_MSG=""
@@ -23,6 +25,7 @@ COMMIT_MSG=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --setup) DO_SETUP=true; shift ;;
+    --yes|-y) AUTO_YES=true; shift ;;
     --bump) BUMP="${2:-patch}"; shift 2 ;;
     --tag) CUSTOM_TAG="${2:-}"; shift 2 ;;
     --message|-m) COMMIT_MSG="${2:-}"; shift 2 ;;
@@ -140,20 +143,41 @@ echo "[4/5] Poprzedni tag: ${LATEST_TAG:-brak} -> Nowy tag wydania: $NEW_TAG"
 # 5. Commit, push gałęzi main i wypchnięcie tagu (uruchomi GitHub Actions!)
 if [[ -n "$(git status --porcelain)" ]]; then
   DEFAULT_MSG="Wydanie HomePanel ${NEW_TAG}"
-  if [[ -z "$COMMIT_MSG" ]]; then
+  if [[ -z "$COMMIT_MSG" && "$AUTO_YES" == false ]]; then
     read -r -p "Opis zmian [$DEFAULT_MSG]: " INPUT_MSG
     COMMIT_MSG="${INPUT_MSG:-$DEFAULT_MSG}"
+  elif [[ -z "$COMMIT_MSG" ]]; then
+    COMMIT_MSG="$DEFAULT_MSG"
   fi
   git add .
   git commit -m "$COMMIT_MSG"
 else
-  echo "Brak niezapisanych zmian — wypycham sam tag $NEW_TAG."
+  echo "Brak niezapisanych zmian — wypycham istniejący commit i tag $NEW_TAG."
 fi
 
 echo "[5/5] Wysyłam gałąź main i tag $NEW_TAG na GitHub..."
-git push -u origin main
+PUSH_OUT="$(mktemp)"
+if ! git push -u origin main 2>&1 | tee "$PUSH_OUT"; then
+  if grep -q "workflow" "$PUSH_OUT"; then
+    echo ""
+    echo "=================================================================="
+    echo "BŁĄD: Token GitHub nie ma uprawnienia 'workflow'!"
+    echo "Naprawa (30 s):"
+    echo "  1) Otwórz: https://github.com/settings/tokens"
+    echo "  2) Zaznacz checkbox 'workflow' przy swoim tokenie i kliknij Update."
+    echo "  3) Jeśli tworzysz NOWY token, usuń stary z Keychain:"
+    echo "     printf 'protocol=https\nhost=github.com\n' | git credential-osxkeychain erase"
+    echo "  4) Uruchom skrypt ponownie:"
+    echo "     ./scripts/publish-release.sh --yes"
+    echo "=================================================================="
+  fi
+  rm -f "$PUSH_OUT"
+  exit 1
+fi
+rm -f "$PUSH_OUT"
+
 git tag -f "$NEW_TAG"
-git push origin "$NEW_TAG"
+git push -f origin "$NEW_TAG"
 
 echo ""
 echo "=================================================================="

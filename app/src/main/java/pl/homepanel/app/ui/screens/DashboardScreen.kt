@@ -76,6 +76,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
@@ -83,6 +84,8 @@ import pl.homepanel.app.data.AlarmState
 import pl.homepanel.app.data.AppSettings
 import pl.homepanel.app.data.CustomModeTile
 import pl.homepanel.app.data.DailyForecast
+import pl.homepanel.app.data.DashboardLayoutConfig
+import pl.homepanel.app.data.DashboardWidgetConfig
 import pl.homepanel.app.data.HaDomain
 import pl.homepanel.app.data.HaEntity
 import pl.homepanel.app.data.HomeMode
@@ -92,10 +95,13 @@ import pl.homepanel.app.data.TabletHealth
 import pl.homepanel.app.data.WeatherInfo
 import pl.homepanel.app.ui.components.AlarmWaveBadge
 import pl.homepanel.app.ui.components.CurtainSwitchArt
+import pl.homepanel.app.ui.components.DashboardEditToolbar
+import pl.homepanel.app.ui.components.EditableWidgetFrame
 import pl.homepanel.app.ui.components.GlassCard
 import pl.homepanel.app.ui.components.LightDetailDialog
 import pl.homepanel.app.ui.components.PendantLampArt
 import pl.homepanel.app.ui.components.WeatherArt
+import pl.homepanel.app.ui.components.WidgetEditorDialog
 import pl.homepanel.app.ui.theme.PanelColors
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -132,15 +138,37 @@ fun DashboardScreen(
     onToggleAutomation: (String) -> Unit,
     onRunAutomation: (PanelAutomation) -> Unit,
     onOpenWeatherFullscreen: () -> Unit,
+    isEditMode: Boolean = false,
+    onAdjustColumn: (Int, Float) -> Unit = { _, _ -> },
+    onAdjustGap: (Int) -> Unit = {},
+    onAdjustWidgetSize: (String, Float) -> Unit = { _, _ -> },
+    onAdjustWidgetScale: (String, Float) -> Unit = { _, _ -> },
+    onMoveWidgetInColumn: (String, Int) -> Unit = { _, _ -> },
+    onMoveWidgetNextColumn: (String) -> Unit = {},
+    onUpdateWidget: (DashboardWidgetConfig) -> Unit = {},
+    onResetLayout: () -> Unit = {},
+    onExitEditMode: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val pagerState = rememberPagerState(pageCount = { 2 })
 
     var editingTile by remember { mutableStateOf<CustomModeTile?>(null) }
+    var editingWidget by remember { mutableStateOf<DashboardWidgetConfig?>(null) }
     var coverDialogEntity by remember { mutableStateOf<HaEntity?>(null) }
     var lightDialogEntity by remember { mutableStateOf<HaEntity?>(null) }
 
     Column(modifier = modifier.fillMaxSize()) {
+        if (isEditMode && pagerState.currentPage == 0) {
+            DashboardEditToolbar(
+                layout = settings.dashboardLayout,
+                onAdjustColumn = onAdjustColumn,
+                onAdjustGap = onAdjustGap,
+                onReset = onResetLayout,
+                onDone = onExitEditMode,
+                modifier = Modifier.padding(bottom = 8.dp)
+            )
+        }
+
         HorizontalPager(
             state = pagerState,
             modifier = Modifier
@@ -164,7 +192,14 @@ fun DashboardScreen(
                     onOpenLightDialog = { lightDialogEntity = it },
                     onSetLightBrightness = { id, pct -> onSetLightBrightness(id, pct, null) },
                     onActivateScene = onActivateScene,
-                    onWeatherClick = onOpenWeatherFullscreen
+                    onWeatherClick = onOpenWeatherFullscreen,
+                    isEditMode = isEditMode,
+                    onAdjustWidgetSize = onAdjustWidgetSize,
+                    onAdjustWidgetScale = onAdjustWidgetScale,
+                    onMoveWidgetInColumn = onMoveWidgetInColumn,
+                    onMoveWidgetNextColumn = onMoveWidgetNextColumn,
+                    onEditWidget = { editingWidget = it },
+                    onHideWidget = { w -> onUpdateWidget(w.copy(visible = false)) }
                 )
 
                 else -> DashboardSecondPage(
@@ -354,6 +389,14 @@ fun DashboardScreen(
             onApply = { pct, kelvin -> onSetLightBrightness(light.entityId, pct, kelvin) }
         )
     }
+
+    editingWidget?.let { w ->
+        WidgetEditorDialog(
+            widget = w,
+            onDismiss = { editingWidget = null },
+            onSave = { updated -> onUpdateWidget(updated) }
+        )
+    }
 }
 
 @Composable
@@ -373,116 +416,149 @@ private fun DashboardMainPage(
     onOpenLightDialog: (HaEntity) -> Unit,
     onSetLightBrightness: (String, Int) -> Unit,
     onActivateScene: (String) -> Unit,
-    onWeatherClick: () -> Unit
+    onWeatherClick: () -> Unit,
+    isEditMode: Boolean,
+    onAdjustWidgetSize: (String, Float) -> Unit,
+    onAdjustWidgetScale: (String, Float) -> Unit,
+    onMoveWidgetInColumn: (String, Int) -> Unit,
+    onMoveWidgetNextColumn: (String) -> Unit,
+    onEditWidget: (DashboardWidgetConfig) -> Unit,
+    onHideWidget: (DashboardWidgetConfig) -> Unit
 ) {
+    val layout = settings.dashboardLayout
+    val gap = layout.cardGapDp.dp
+    val corner = layout.cardCornerDp.dp
+
     val activeSwitches = entities.values.count { it.domain == HaDomain.SWITCH && it.isOn }
     val openCovers = entities.values.count { it.domain == HaDomain.COVER && !it.state.equals("closed", ignoreCase = true) }
     val totalCovers = entities.values.count { it.domain == HaDomain.COVER }
     val activeLights = entities.values.count { it.domain == HaDomain.LIGHT && it.isOn }
 
-    val featuredCover = entities[settings.featuredCoverEntityId]
-        ?: entities.values.firstOrNull { it.domain == HaDomain.COVER }
-
-    val featuredDimmer = entities[settings.featuredDimmerEntityId]
-        ?: entities.values.firstOrNull { it.domain == HaDomain.LIGHT }
-
-    val featuredScene = entities[settings.featuredSceneEntityId]
-        ?: entities.values.firstOrNull { it.domain == HaDomain.SCENE }
+    val colWeights = listOf(layout.col1Weight, layout.col2Weight, layout.col3Weight)
 
     Row(
         modifier = Modifier.fillMaxSize(),
-        horizontalArrangement = Arrangement.spacedBy(14.dp)
+        horizontalArrangement = Arrangement.spacedBy(gap)
     ) {
-        // === KOLUMNA 1: Zegar + Pogoda oraz liczniki ===
-        Column(
-            modifier = Modifier
-                .weight(0.32f)
-                .fillMaxHeight(),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            ClockWeatherCard(
-                weather = weather,
-                onClick = onWeatherClick,
-                modifier = Modifier
-                    .weight(0.67f)
-                    .fillMaxWidth()
-            )
-            StatusCountersCard(
-                switchesCount = activeSwitches,
-                coversCount = if (totalCovers > 0) openCovers else 0,
-                lightsCount = activeLights,
-                onClickSwitches = { onOpenDevicesFilter(HaDomain.SWITCH) },
-                onClickCovers = { onOpenDevicesFilter(HaDomain.COVER) },
-                onClickLights = { onOpenDevicesFilter(HaDomain.LIGHT) },
-                modifier = Modifier
-                    .weight(0.33f)
-                    .fillMaxWidth()
-            )
-        }
+        for (colIdx in 0..2) {
+            val colWidgets = layout.widgets
+                .filter { it.column == colIdx && it.visible }
+                .sortedBy { it.order }
 
-        // === KOLUMNA 2: Tryb Domu (złoty) + siatka 2x2 Customize Mode ===
-        Column(
-            modifier = Modifier
-                .weight(0.31f)
-                .fillMaxHeight(),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            HomeModeCard(
-                currentMode = homeMode,
-                alarmState = alarmState,
-                onSelectMode = onSelectHomeMode,
+            Column(
                 modifier = Modifier
-                    .weight(0.36f)
-                    .fillMaxWidth()
-            )
-            CustomModesGridCard(
-                modes = settings.customModes.take(4),
-                onToggleMode = onToggleCustomMode,
-                onLongPressMode = onLongPressCustomMode,
-                modifier = Modifier
-                    .weight(0.64f)
-                    .fillMaxWidth()
-            )
-        }
+                    .weight(colWeights[colIdx].coerceAtLeast(0.15f))
+                    .fillMaxHeight(),
+                verticalArrangement = Arrangement.spacedBy(gap)
+            ) {
+                colWidgets.forEach { w ->
+                    val scale = w.contentScale.coerceIn(0.75f, 1.45f)
+                    EditableWidgetFrame(
+                        widget = w,
+                        isEditMode = isEditMode,
+                        cornerRadius = corner,
+                        onResizeHeight = { d -> onAdjustWidgetSize(w.id, d) },
+                        onResizeScale = { d -> onAdjustWidgetScale(w.id, d) },
+                        onMoveUp = { onMoveWidgetInColumn(w.id, -1) },
+                        onMoveDown = { onMoveWidgetInColumn(w.id, 1) },
+                        onMoveColumn = { onMoveWidgetNextColumn(w.id) },
+                        onEdit = { onEditWidget(w) },
+                        onHide = { onHideWidget(w) },
+                        modifier = Modifier
+                            .weight(w.sizeWeight.coerceAtLeast(0.25f))
+                            .fillMaxWidth()
+                    ) {
+                        when (w.id) {
+                            DashboardLayoutConfig.WIDGET_CLOCK -> ClockWeatherCard(
+                                weather = weather,
+                                scale = scale,
+                                cornerRadius = corner,
+                                subtitleOverride = w.subtitle,
+                                onClick = onWeatherClick,
+                                modifier = Modifier.fillMaxSize()
+                            )
 
-        // === KOLUMNA 3: Zasłony, Sceny, Ściemniacz ===
-        Column(
-            modifier = Modifier
-                .weight(0.37f)
-                .fillMaxHeight(),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            CoverFeatureCard(
-                entity = featuredCover,
-                onToggle = {
-                    featuredCover?.let { onToggleEntity(it.entityId) }
-                },
-                onMore = {
-                    featuredCover?.let(onOpenCoverDialog)
-                },
-                modifier = Modifier
-                    .weight(0.31f)
-                    .fillMaxWidth()
-            )
-            ScenesFeatureCard(
-                sceneName = featuredScene?.friendlyName ?: "Ulubiona scena",
-                onRunFavorite = {
-                    featuredScene?.let { onActivateScene(it.entityId) } ?: onOpenScenes()
-                },
-                onOpenAll = onOpenScenes,
-                modifier = Modifier
-                    .weight(0.31f)
-                    .fillMaxWidth()
-            )
-            DimmerFeatureCard(
-                entity = featuredDimmer,
-                onToggle = { featuredDimmer?.let { onToggleEntity(it.entityId) } },
-                onMore = { featuredDimmer?.let(onOpenLightDialog) },
-                onBrightnessChange = { pct -> featuredDimmer?.let { onSetLightBrightness(it.entityId, pct) } },
-                modifier = Modifier
-                    .weight(0.38f)
-                    .fillMaxWidth()
-            )
+                            DashboardLayoutConfig.WIDGET_COUNTERS -> StatusCountersCard(
+                                switchesCount = activeSwitches,
+                                coversCount = if (totalCovers > 0) openCovers else 0,
+                                lightsCount = activeLights,
+                                scale = scale,
+                                cornerRadius = corner,
+                                onClickSwitches = { onOpenDevicesFilter(HaDomain.SWITCH) },
+                                onClickCovers = { onOpenDevicesFilter(HaDomain.COVER) },
+                                onClickLights = { onOpenDevicesFilter(HaDomain.LIGHT) },
+                                modifier = Modifier.fillMaxSize()
+                            )
+
+                            DashboardLayoutConfig.WIDGET_HOME_MODE -> HomeModeCard(
+                                currentMode = homeMode,
+                                alarmState = alarmState,
+                                titleOverride = w.title,
+                                scale = scale,
+                                cornerRadius = corner,
+                                onSelectMode = onSelectHomeMode,
+                                modifier = Modifier.fillMaxSize()
+                            )
+
+                            DashboardLayoutConfig.WIDGET_CUSTOM_MODES -> CustomModesGridCard(
+                                modes = settings.customModes.take(4),
+                                cornerRadius = corner,
+                                onToggleMode = onToggleCustomMode,
+                                onLongPressMode = onLongPressCustomMode,
+                                modifier = Modifier.fillMaxSize()
+                            )
+
+                            DashboardLayoutConfig.WIDGET_COVER -> {
+                                val targetId = w.entityId.ifBlank { settings.featuredCoverEntityId }
+                                val featuredCover = entities[targetId]
+                                    ?: entities.values.firstOrNull { it.domain == HaDomain.COVER }
+                                CoverFeatureCard(
+                                    entity = featuredCover,
+                                    titleOverride = w.title,
+                                    subtitleOverride = w.subtitle,
+                                    scale = scale,
+                                    cornerRadius = corner,
+                                    onToggle = { featuredCover?.let { onToggleEntity(it.entityId) } },
+                                    onMore = { featuredCover?.let(onOpenCoverDialog) },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+
+                            DashboardLayoutConfig.WIDGET_SCENES -> {
+                                val targetId = w.entityId.ifBlank { settings.featuredSceneEntityId }
+                                val featuredScene = entities[targetId]
+                                    ?: entities.values.firstOrNull { it.domain == HaDomain.SCENE }
+                                ScenesFeatureCard(
+                                    titleOverride = w.title,
+                                    sceneName = w.subtitle.ifBlank { featuredScene?.friendlyName ?: "Ulubiona scena" },
+                                    scale = scale,
+                                    cornerRadius = corner,
+                                    onRunFavorite = { featuredScene?.let { onActivateScene(it.entityId) } ?: onOpenScenes() },
+                                    onOpenAll = onOpenScenes,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+
+                            DashboardLayoutConfig.WIDGET_DIMMER -> {
+                                val targetId = w.entityId.ifBlank { settings.featuredDimmerEntityId }
+                                val featuredDimmer = entities[targetId]
+                                    ?: entities.values.firstOrNull { it.domain == HaDomain.LIGHT }
+                                DimmerFeatureCard(
+                                    entity = featuredDimmer,
+                                    titleOverride = w.title,
+                                    subtitleOverride = w.subtitle,
+                                    scale = scale,
+                                    cornerRadius = corner,
+                                    onToggle = { featuredDimmer?.let { onToggleEntity(it.entityId) } },
+                                    onMore = { featuredDimmer?.let(onOpenLightDialog) },
+                                    onBrightnessChange = { pct -> featuredDimmer?.let { onSetLightBrightness(it.entityId, pct) } },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -490,6 +566,9 @@ private fun DashboardMainPage(
 @Composable
 private fun ClockWeatherCard(
     weather: WeatherInfo,
+    scale: Float = 1f,
+    cornerRadius: Dp = 22.dp,
+    subtitleOverride: String = "",
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -504,9 +583,10 @@ private fun ClockWeatherCard(
 
     val hourText = now.format(DateTimeFormatter.ofPattern("HH"))
     val minuteText = now.format(DateTimeFormatter.ofPattern("mm"))
-    val dateText = now.format(DateTimeFormatter.ofPattern("d MMM EEEE", Locale("pl", "PL")))
+    val dateText = subtitleOverride.ifBlank { now.format(DateTimeFormatter.ofPattern("d MMM EEEE", Locale("pl", "PL"))) }
 
     GlassCard(
+        cornerRadius = cornerRadius,
         modifier = modifier.clickable(onClick = onClick)
     ) {
         Box(
@@ -514,7 +594,6 @@ private fun ClockWeatherCard(
                 .fillMaxSize()
                 .padding(20.dp)
         ) {
-            // Ilustracja pogody po prawej stronie (dotknij, aby otworzyć prognozę)
             Column(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -523,38 +602,36 @@ private fun ClockWeatherCard(
             ) {
                 WeatherArt(
                     condition = weather.condition,
-                    modifier = Modifier.size(width = 122.dp, height = 100.dp)
+                    modifier = Modifier.size(width = (122 * scale).dp, height = (100 * scale).dp)
                 )
                 Text(
                     text = "Prognoza ›",
                     color = PanelColors.AmberAccent.copy(alpha = 0.85f),
-                    fontSize = 11.sp,
+                    fontSize = (11 * scale).sp,
                     fontWeight = FontWeight.Medium
                 )
             }
 
-            // Duży, pogrubiony zegar pionowy (HH nad mm)
             Column(
                 modifier = Modifier.align(Alignment.TopStart),
-                verticalArrangement = Arrangement.spacedBy((-18).dp)
+                verticalArrangement = Arrangement.spacedBy((-18 * scale).dp)
             ) {
                 Text(
                     text = hourText,
                     color = PanelColors.TextPrimary,
-                    fontSize = 78.sp,
+                    fontSize = (78 * scale).sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = (-3).sp
                 )
                 Text(
                     text = minuteText,
                     color = PanelColors.TextPrimary,
-                    fontSize = 78.sp,
+                    fontSize = (78 * scale).sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = (-3).sp
                 )
             }
 
-            // Data + temperatura na dole
             Column(
                 modifier = Modifier.align(Alignment.BottomStart),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -562,7 +639,7 @@ private fun ClockWeatherCard(
                 Text(
                     text = dateText,
                     color = PanelColors.TextSecondary,
-                    fontSize = 14.sp,
+                    fontSize = (14 * scale).sp,
                     maxLines = 1
                 )
                 Row(
@@ -572,7 +649,7 @@ private fun ClockWeatherCard(
                     Text(
                         text = "${String.format(Locale.US, "%.1f", weather.temperature)}°",
                         color = PanelColors.TextPrimary,
-                        fontSize = 28.sp,
+                        fontSize = (28 * scale).sp,
                         fontWeight = FontWeight.SemiBold
                     )
                     if (weather.outdoorTemperature != null &&
@@ -921,48 +998,25 @@ private fun StatusCountersCard(
     switchesCount: Int,
     coversCount: Int,
     lightsCount: Int,
+    scale: Float = 1f,
+    cornerRadius: Dp = 22.dp,
     onClickSwitches: () -> Unit,
     onClickCovers: () -> Unit,
     onClickLights: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    GlassCard(modifier = modifier) {
+    GlassCard(cornerRadius = cornerRadius, modifier = modifier) {
         Row(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(vertical = 14.dp, horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            CounterCell(
-                icon = Icons.Outlined.ToggleOn,
-                count = switchesCount,
-                onClick = onClickSwitches,
-                modifier = Modifier.weight(1f)
-            )
-            Box(
-                modifier = Modifier
-                    .width(1.dp)
-                    .fillMaxHeight(0.68f)
-                    .background(PanelColors.CardBorder)
-            )
-            CounterCell(
-                icon = Icons.Outlined.Window,
-                count = coversCount,
-                onClick = onClickCovers,
-                modifier = Modifier.weight(1f)
-            )
-            Box(
-                modifier = Modifier
-                    .width(1.dp)
-                    .fillMaxHeight(0.68f)
-                    .background(PanelColors.CardBorder)
-            )
-            CounterCell(
-                icon = Icons.Outlined.Lightbulb,
-                count = lightsCount,
-                onClick = onClickLights,
-                modifier = Modifier.weight(1f)
-            )
+            CounterCell(Icons.Outlined.ToggleOn, switchesCount, scale, onClickSwitches, Modifier.weight(1f))
+            Box(Modifier.width(1.dp).fillMaxHeight(0.68f).background(PanelColors.CardBorder))
+            CounterCell(Icons.Outlined.Window, coversCount, scale, onClickCovers, Modifier.weight(1f))
+            Box(Modifier.width(1.dp).fillMaxHeight(0.68f).background(PanelColors.CardBorder))
+            CounterCell(Icons.Outlined.Lightbulb, lightsCount, scale, onClickLights, Modifier.weight(1f))
         }
     }
 }
@@ -971,6 +1025,7 @@ private fun StatusCountersCard(
 private fun CounterCell(
     icon: ImageVector,
     count: Int,
+    scale: Float,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -982,19 +1037,9 @@ private fun CounterCell(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = PanelColors.TextPrimary.copy(alpha = 0.88f),
-            modifier = Modifier.size(30.dp)
-        )
+        Icon(icon, null, tint = PanelColors.TextPrimary.copy(alpha = 0.88f), modifier = Modifier.size((30 * scale).dp))
         Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = count.toString(),
-            color = PanelColors.TextPrimary,
-            fontSize = 22.sp,
-            fontWeight = FontWeight.Light
-        )
+        Text(count.toString(), color = PanelColors.TextPrimary, fontSize = (22 * scale).sp, fontWeight = FontWeight.Light)
     }
 }
 
@@ -1002,11 +1047,14 @@ private fun CounterCell(
 private fun HomeModeCard(
     currentMode: HomeMode,
     alarmState: AlarmState,
+    titleOverride: String = "",
+    scale: Float = 1f,
+    cornerRadius: Dp = 22.dp,
     onSelectMode: (HomeMode) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val isAlert = alarmState == AlarmState.TRIGGERED
-    val shape = RoundedCornerShape(22.dp)
+    val shape = RoundedCornerShape(cornerRadius)
     val bgBrush = if (isAlert) {
         Brush.linearGradient(
             colors = listOf(Color(0xFFEF4E4E), Color(0xFFB71C1C)),
@@ -1054,9 +1102,9 @@ private fun HomeModeCard(
             ) {
                 Column {
                     Text(
-                        text = "Tryb Domu",
+                        text = titleOverride.ifBlank { "Tryb Domu" },
                         color = Color.White,
-                        fontSize = 18.sp,
+                        fontSize = (18 * scale).sp,
                         fontWeight = FontWeight.Normal
                     )
                     if (alarmState != AlarmState.DISARMED) {
@@ -1135,11 +1183,13 @@ private fun ModeCircleButton(
 @Composable
 private fun CustomModesGridCard(
     modes: List<CustomModeTile>,
+    cornerRadius: Dp = 22.dp,
     onToggleMode: (String) -> Unit,
     onLongPressMode: (CustomModeTile) -> Unit,
     modifier: Modifier = Modifier
 ) {
     GlassCard(
+        cornerRadius = cornerRadius,
         modifier = modifier,
         backgroundColor = Color(0x9E191B21)
     ) {
@@ -1274,6 +1324,10 @@ private fun CustomModeTileBox(
 @Composable
 private fun CoverFeatureCard(
     entity: HaEntity?,
+    titleOverride: String = "",
+    subtitleOverride: String = "",
+    scale: Float = 1f,
+    cornerRadius: Dp = 22.dp,
     onToggle: () -> Unit,
     onMore: () -> Unit,
     modifier: Modifier = Modifier
@@ -1281,6 +1335,7 @@ private fun CoverFeatureCard(
     val isOpen = entity?.let { !it.state.equals("closed", ignoreCase = true) } ?: false
     val pos = entity?.currentPosition
     GlassCard(
+        cornerRadius = cornerRadius,
         modifier = modifier.clickable(onClick = onToggle)
     ) {
         Box(
@@ -1290,20 +1345,22 @@ private fun CoverFeatureCard(
         ) {
             Column(modifier = Modifier.align(Alignment.TopStart)) {
                 Text(
-                    text = entity?.friendlyName ?: "Somfy Zasłony",
+                    text = titleOverride.ifBlank { entity?.friendlyName ?: "Somfy Zasłony" },
                     color = PanelColors.TextPrimary,
-                    fontSize = 18.sp,
+                    fontSize = (18 * scale).sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = buildString {
-                        append(entity?.area?.ifBlank { "salon" } ?: "salon")
-                        if (pos != null) append(" • $pos%")
+                    text = subtitleOverride.ifBlank {
+                        buildString {
+                            append(entity?.area?.ifBlank { "salon" } ?: "salon")
+                            if (pos != null) append(" • $pos%")
+                        }
                     },
                     color = PanelColors.TextSecondary,
-                    fontSize = 13.sp
+                    fontSize = (13 * scale).sp
                 )
             }
 
@@ -1313,16 +1370,12 @@ private fun CoverFeatureCard(
                     .align(Alignment.TopEnd)
                     .size(28.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.MoreHoriz,
-                    contentDescription = "Ustaw pozycję",
-                    tint = PanelColors.TextSecondary
-                )
+                Icon(Icons.Outlined.MoreHoriz, "Ustaw pozycję", tint = PanelColors.TextSecondary)
             }
 
             CurtainSwitchArt(
                 isOpen = isOpen,
-                size = 54.dp,
+                size = (54 * scale).dp,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(end = 6.dp)
@@ -1333,12 +1386,16 @@ private fun CoverFeatureCard(
 
 @Composable
 private fun ScenesFeatureCard(
+    titleOverride: String = "",
     sceneName: String,
+    scale: Float = 1f,
+    cornerRadius: Dp = 22.dp,
     onRunFavorite: () -> Unit,
     onOpenAll: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     GlassCard(
+        cornerRadius = cornerRadius,
         modifier = modifier.clickable(onClick = onOpenAll)
     ) {
         Box(
@@ -1348,41 +1405,31 @@ private fun ScenesFeatureCard(
         ) {
             Column(modifier = Modifier.align(Alignment.TopStart)) {
                 Text(
-                    text = "Sceny",
+                    text = titleOverride.ifBlank { "Sceny" },
                     color = PanelColors.TextPrimary,
-                    fontSize = 18.sp
+                    fontSize = (18 * scale).sp
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = sceneName,
                     color = PanelColors.TextSecondary,
-                    fontSize = 13.sp,
+                    fontSize = (13 * scale).sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
 
-            // Charakterystyczny złoty zaokrąglony kwadrat z sercem
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(end = 6.dp)
-                    .size(54.dp)
+                    .size((54 * scale).dp)
                     .clip(RoundedCornerShape(18.dp))
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color(0xFFFFDDA0), PanelColors.SceneYellow)
-                        )
-                    )
+                    .background(Brush.verticalGradient(listOf(Color(0xFFFFDDA0), PanelColors.SceneYellow)))
                     .clickable(onClick = onRunFavorite),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.Favorite,
-                    contentDescription = "Uruchom scenę",
-                    tint = Color(0xFF232018),
-                    modifier = Modifier.size(28.dp)
-                )
+                Icon(Icons.Outlined.Favorite, "Uruchom scenę", tint = Color(0xFF232018), modifier = Modifier.size((28 * scale).dp))
             }
         }
     }
@@ -1391,6 +1438,10 @@ private fun ScenesFeatureCard(
 @Composable
 private fun DimmerFeatureCard(
     entity: HaEntity?,
+    titleOverride: String = "",
+    subtitleOverride: String = "",
+    scale: Float = 1f,
+    cornerRadius: Dp = 22.dp,
     onToggle: () -> Unit,
     onMore: () -> Unit,
     onBrightnessChange: (Int) -> Unit,
@@ -1399,7 +1450,7 @@ private fun DimmerFeatureCard(
     val pct = entity?.brightnessPercent ?: 0
     val frac = pct / 100f
     var sliderVal by remember(pct) { mutableFloatStateOf(pct.toFloat()) }
-    val shape = RoundedCornerShape(22.dp)
+    val shape = RoundedCornerShape(cornerRadius)
 
     Box(
         modifier = modifier
@@ -1421,15 +1472,14 @@ private fun DimmerFeatureCard(
                 .align(Alignment.TopEnd)
                 .size(28.dp)
         ) {
-            Icon(Icons.Outlined.MoreHoriz, contentDescription = "Jasność i barwa CCT", tint = PanelColors.TextSecondary)
+            Icon(Icons.Outlined.MoreHoriz, "Jasność i barwa CCT", tint = PanelColors.TextSecondary)
         }
 
-        // Lampa wisząca po prawej stronie (kliknięcie włącza/wyłącza)
         PendantLampArt(
             brightnessFraction = sliderVal / 100f,
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .size(width = 92.dp, height = 96.dp)
+                .size(width = (92 * scale).dp, height = (96 * scale).dp)
                 .clickable(onClick = onToggle)
         )
 
@@ -1439,16 +1489,16 @@ private fun DimmerFeatureCard(
         ) {
             Column {
                 Text(
-                    text = entity?.friendlyName ?: "Ściemniacz",
+                    text = titleOverride.ifBlank { entity?.friendlyName ?: "Ściemniacz" },
                     color = PanelColors.TextPrimary,
-                    fontSize = 18.sp,
+                    fontSize = (18 * scale).sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "${entity?.area?.ifBlank { "salon" } ?: "salon"} • ${sliderVal.toInt()}%",
+                    text = subtitleOverride.ifBlank { "${entity?.area?.ifBlank { "salon" } ?: "salon"} • ${sliderVal.toInt()}%" },
                     color = PanelColors.TextSecondary,
-                    fontSize = 13.sp
+                    fontSize = (13 * scale).sp
                 )
             }
 

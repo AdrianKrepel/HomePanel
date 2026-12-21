@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Checklist
+import androidx.compose.material.icons.outlined.DashboardCustomize
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Router
@@ -64,6 +65,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import pl.homepanel.app.data.AppSettings
 import pl.homepanel.app.data.ConnectionStatus
+import pl.homepanel.app.data.DashboardLayoutConfig
+import pl.homepanel.app.data.DashboardWidgetConfig
 import pl.homepanel.app.data.HaAuthMode
 import pl.homepanel.app.data.HaDomain
 import pl.homepanel.app.data.HaEntity
@@ -91,6 +94,9 @@ fun MoreSettingsScreen(
     onCheckUpdate: (feedUrl: String) -> Unit,
     onInstallUpdate: () -> Unit,
     onOpenUnknownSources: () -> Unit,
+    onEnterLayoutEditMode: () -> Unit,
+    onRestoreWidget: (DashboardWidgetConfig) -> Unit,
+    onResetDashboardLayout: () -> Unit,
     onLockAdmin: () -> Unit,
     onRequestCameraPermission: () -> Unit,
     onOpenHomeChooser: () -> Unit,
@@ -444,6 +450,47 @@ fun MoreSettingsScreen(
                         Icon(Icons.Outlined.Checklist, null, tint = Color.White, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("Wybierz dostępne encje", color = Color.White)
+                    }
+                }
+
+                // Sekcja edycji wyglądu pulpitu i widgetów (tylko administrator)
+                SettingsSection(title = "Wygląd pulpitu i widgety (Administrator)", icon = Icons.Outlined.DashboardCustomize) {
+                    val hiddenWidgets = settings.dashboardLayout.widgets.filter { !it.visible }
+                    Text(
+                        text = "Układ: kolumny ${(settings.dashboardLayout.col1Weight * 100).toInt()}% / " +
+                            "${(settings.dashboardLayout.col2Weight * 100).toInt()}% / " +
+                            "${(settings.dashboardLayout.col3Weight * 100).toInt()}% • " +
+                            "odstęp ${settings.dashboardLayout.cardGapDp} dp • " +
+                            "rogi ${settings.dashboardLayout.cardCornerDp} dp",
+                        color = PanelColors.TextSecondary,
+                        fontSize = 12.sp
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = onEnterLayoutEditMode,
+                            colors = ButtonDefaults.buttonColors(containerColor = PanelColors.AmberAccent),
+                            modifier = Modifier.weight(1.3f)
+                        ) {
+                            Icon(Icons.Outlined.DashboardCustomize, null, tint = Color.Black, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Edytuj pulpit na żywo", color = Color.Black, fontWeight = FontWeight.SemiBold)
+                        }
+                        OutlinedButton(
+                            onClick = onResetDashboardLayout,
+                            modifier = Modifier.weight(0.7f)
+                        ) {
+                            Text("Reset")
+                        }
+                    }
+                    if (hiddenWidgets.isNotEmpty()) {
+                        Text("Ukryte widgety (kliknij, aby przywrócić):", color = PanelColors.AmberAccent, fontSize = 11.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            hiddenWidgets.forEach { hw ->
+                                OutlinedButton(onClick = { onRestoreWidget(hw) }) {
+                                    Text("+ ${hw.title.ifBlank { DashboardLayoutConfig.defaultLabel(hw.id) }}", fontSize = 11.sp)
+                                }
+                            }
+                        }
                     }
                 }
 

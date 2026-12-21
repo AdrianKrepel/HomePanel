@@ -286,6 +286,7 @@ class MainActivity : ComponentActivity() {
                 override fun getConnectionStatus() = viewModel.connectionStatus.value
                 override fun getAutomations() = viewModel.automations.value
                 override fun isDimmed() = viewModel.isDimmed.value
+                override fun isLayoutEditMode() = viewModel.isLayoutEditMode.value
 
                 override fun onAction(json: JSONObject): String {
                     var message = ""
@@ -462,6 +463,7 @@ private fun HomePanelRoot(
     }
     val dailyForecast by viewModel.dailyForecast.collectAsState()
     val isAdminUnlocked by viewModel.isAdminUnlocked.collectAsState()
+    val isLayoutEditMode by viewModel.isLayoutEditMode.collectAsState()
     val updateState by viewModel.updateState.collectAsState()
     val tabletHealth by viewModel.tabletHealth.collectAsState()
     val connectionStatus by viewModel.connectionStatus.collectAsState()
@@ -612,7 +614,17 @@ private fun HomePanelRoot(
                             onOpenWeatherFullscreen = {
                                 viewModel.refreshWeatherForecast()
                                 showWeatherFullscreen = true
-                            }
+                            },
+                            isEditMode = isLayoutEditMode,
+                            onAdjustColumn = { col, delta -> viewModel.adjustColumnWeight(col, delta) },
+                            onAdjustGap = { delta -> viewModel.adjustCardGap(delta) },
+                            onAdjustWidgetSize = { id, d -> viewModel.adjustWidgetSize(id, d) },
+                            onAdjustWidgetScale = { id, d -> viewModel.adjustWidgetScale(id, d) },
+                            onMoveWidgetInColumn = { id, dir -> viewModel.moveWidgetInColumn(id, dir) },
+                            onMoveWidgetNextColumn = { id -> viewModel.moveWidgetToNextColumn(id) },
+                            onUpdateWidget = { w -> viewModel.updateDashboardWidget(w) },
+                            onResetLayout = { viewModel.resetDashboardLayout() },
+                            onExitEditMode = { viewModel.exitLayoutEditMode(lockAdminAfter = true) }
                         )
 
                         NavTab.SECURITY -> SecurityScreen(
@@ -687,6 +699,9 @@ private fun HomePanelRoot(
                                     },
                                     onInstallUpdate = { viewModel.downloadAndInstallUpdate() },
                                     onOpenUnknownSources = { viewModel.openUnknownSourcesSettings() },
+                                    onEnterLayoutEditMode = { viewModel.enterLayoutEditMode() },
+                                    onRestoreWidget = { w -> viewModel.updateDashboardWidget(w.copy(visible = true)) },
+                                    onResetDashboardLayout = { viewModel.resetDashboardLayout() },
                                     onLockAdmin = { viewModel.lockAdmin() },
                                     onRequestCameraPermission = onRequestCameraPermission,
                                     onOpenHomeChooser = onOpenHomeChooser,

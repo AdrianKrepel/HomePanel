@@ -21,6 +21,8 @@ import pl.homepanel.app.data.AutomationAction
 import pl.homepanel.app.data.ConnectionStatus
 import pl.homepanel.app.data.CustomModeTile
 import pl.homepanel.app.data.DailyForecast
+import pl.homepanel.app.data.DashboardLayoutConfig
+import pl.homepanel.app.data.DashboardWidgetConfig
 import pl.homepanel.app.data.DemoDataProvider
 import pl.homepanel.app.data.HaAuthMode
 import pl.homepanel.app.data.HaDomain
@@ -87,6 +89,9 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val _isAdminUnlocked = MutableStateFlow(false)
     val isAdminUnlocked: StateFlow<Boolean> = _isAdminUnlocked.asStateFlow()
+
+    private val _isLayoutEditMode = MutableStateFlow(false)
+    val isLayoutEditMode: StateFlow<Boolean> = _isLayoutEditMode.asStateFlow()
 
     private val _connectionStatus = MutableStateFlow(ConnectionStatus.DEMO)
     val connectionStatus: StateFlow<ConnectionStatus> = _connectionStatus.asStateFlow()
@@ -396,11 +401,94 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
     // === Nawigacja i widoczność encji ===
 
     fun selectTab(tab: NavTab) {
-        if (_selectedTab.value == NavTab.MORE && tab != NavTab.MORE) {
+        if (_selectedTab.value == NavTab.MORE && tab != NavTab.MORE && !_isLayoutEditMode.value) {
             _isAdminUnlocked.value = false
         }
         _selectedTab.value = tab
         registerUserActivity()
+    }
+
+    fun enterLayoutEditMode() {
+        if (!_isAdminUnlocked.value) {
+            showToast("Zaloguj się jako administrator w zakładce Więcej.")
+            _selectedTab.value = NavTab.MORE
+            return
+        }
+        _isLayoutEditMode.value = true
+        _selectedTab.value = NavTab.HOME
+        registerUserActivity()
+        showToast("Tryb edycji pulpitu aktywny — zmieniaj rozmiary i edytuj widgety.")
+    }
+
+    fun exitLayoutEditMode(lockAdminAfter: Boolean = true) {
+        _isLayoutEditMode.value = false
+        if (lockAdminAfter) _isAdminUnlocked.value = false
+        log("Wygląd pulpitu", "Zapisano układ widgetów pulpitu.")
+        showToast("Zapisano wygląd pulpitu")
+    }
+
+    fun updateDashboardLayout(layout: DashboardLayoutConfig) {
+        saveSettings(_settings.value.copy(dashboardLayout = layout))
+    }
+
+    fun updateDashboardWidget(updated: DashboardWidgetConfig) {
+        val cur = _settings.value.dashboardLayout
+        val nextWidgets = cur.widgets.map { if (it.id == updated.id) updated else it }
+        updateDashboardLayout(cur.copy(widgets = nextWidgets))
+    }
+
+    fun adjustWidgetSize(widgetId: String, deltaWeight: Float) {
+        val cur = _settings.value.dashboardLayout
+        val w = cur.widget(widgetId)
+        updateDashboardWidget(w.copy(sizeWeight = (w.sizeWeight + deltaWeight).coerceIn(0.3f, 2.5f)))
+    }
+
+    fun adjustWidgetScale(widgetId: String, deltaScale: Float) {
+        val cur = _settings.value.dashboardLayout
+        val w = cur.widget(widgetId)
+        updateDashboardWidget(w.copy(contentScale = (w.contentScale + deltaScale).coerceIn(0.75f, 1.45f)))
+    }
+
+    fun adjustColumnWeight(columnIndex: Int, delta: Float) {
+        val cur = _settings.value.dashboardLayout
+        val next = when (columnIndex) {
+            0 -> cur.copy(col1Weight = (cur.col1Weight + delta).coerceIn(0.18f, 0.55f))
+            1 -> cur.copy(col2Weight = (cur.col2Weight + delta).coerceIn(0.18f, 0.55f))
+            else -> cur.copy(col3Weight = (cur.col3Weight + delta).coerceIn(0.18f, 0.55f))
+        }
+        updateDashboardLayout(next)
+    }
+
+    fun adjustCardGap(deltaDp: Int) {
+        val cur = _settings.value.dashboardLayout
+        updateDashboardLayout(cur.copy(cardGapDp = (cur.cardGapDp + deltaDp).coerceIn(6, 28)))
+    }
+
+    fun moveWidgetInColumn(widgetId: String, direction: Int) {
+        val cur = _settings.value.dashboardLayout
+        val target = cur.widget(widgetId)
+        val colList = cur.widgets.filter { it.column == target.column }.sortedBy { it.order }.toMutableList()
+        val idx = colList.indexOfFirst { it.id == widgetId }
+        val newIdx = (idx + direction).coerceIn(0, colList.lastIndex)
+        if (idx == -1 || newIdx == idx) return
+        val item = colList.removeAt(idx)
+        colList.add(newIdx, item)
+        val reordered = colList.mapIndexed { i, w -> w.copy(order = i) }.associateBy { it.id }
+        updateDashboardLayout(cur.copy(widgets = cur.widgets.map { reordered[it.id] ?: it }))
+    }
+
+    fun moveWidgetToNextColumn(widgetId: String) {
+        val cur = _settings.value.dashboardLayout
+        val target = cur.widget(widgetId)
+        val nextCol = (target.column + 1) % 3
+        val nextOrder = (cur.widgets.filter { it.column == nextCol }.maxOfOrNull { it.order } ?: -1) + 1
+        updateDashboardWidget(target.copy(column = nextCol, order = nextOrder))
+    }
+
+    fun resetDashboardLayout() {
+        updateDashboardLayout(DashboardLayoutConfig())
+        log("Wygląd pulpitu", "Przywrócono domyślny układ widgetów.")
+        showToast("Przywrócono domyślny układ pulpitu")
     }
 
     fun unlockAdminWithPin(pin: String): Boolean {
@@ -414,6 +502,7 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun lockAdmin() {
         _isAdminUnlocked.value = false
+        _isLayoutEditMode.value = false
         showToast("Zablokowano panel administratora")
     }
 
@@ -1174,6 +1263,29 @@ class HomePanelViewModel(application: Application) : AndroidViewModel(applicatio
             "dim" -> { setScreenDimmed(true); "Wygaszacz aktywny" }
             "check_update" -> { checkForUpdate(manual = true); "Sprawdzanie aktualizacji..." }
             "install_update" -> { downloadAndInstallUpdate(); "Rozpoczęto pobieranie aktualizacji" }
+            "update_layout" -> {
+                val layoutObj = json.optJSONObject("layout")
+                if (layoutObj != null) {
+                    val parsed = SettingsStore.parseDashboardLayout(layoutObj)
+                    updateDashboardLayout(parsed)
+                    "Zaktualizowano wygląd pulpitu na tablecie"
+                } else "Brak obiektu layout"
+            }
+            "reset_layout" -> {
+                resetDashboardLayout()
+                "Przywrócono domyślny układ pulpitu"
+            }
+            "set_edit_mode" -> {
+                val enabled = json.optBoolean("enabled", false)
+                _isLayoutEditMode.value = enabled
+                if (enabled) {
+                    _isAdminUnlocked.value = true
+                    _selectedTab.value = NavTab.HOME
+                } else {
+                    _isAdminUnlocked.value = false
+                }
+                if (enabled) "Włączono tryb edycji na tablecie" else "Wyłączono tryb edycji na tablecie"
+            }
             else -> "Nieznana akcja: $type"
         }
     }
