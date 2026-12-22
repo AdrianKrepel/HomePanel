@@ -367,6 +367,53 @@ class MainActivity : ComponentActivity() {
                     return true
                 }
 
+                override fun dispatchRemoteSwipe(
+                    x1: Float,
+                    y1: Float,
+                    x2: Float,
+                    y2: Float,
+                    durationMs: Long
+                ): Boolean {
+                    val decor = window.decorView
+                    val w = decor.width
+                    val h = decor.height
+                    if (w <= 0 || h <= 0) return false
+                    val startX = x1.coerceIn(0f, 1f) * w
+                    val startY = y1.coerceIn(0f, 1f) * h
+                    val endX = x2.coerceIn(0f, 1f) * w
+                    val endY = y2.coerceIn(0f, 1f) * h
+                    val steps = 12
+                    val stepDelayMs = (durationMs.coerceIn(80L, 1200L) / steps).coerceAtLeast(8L)
+
+                    mainHandler.post {
+                        viewModel.registerUserActivity()
+                        val downTime = SystemClock.uptimeMillis()
+                        val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, startX, startY, 0)
+                        window.superDispatchTouchEvent(down)
+                        down.recycle()
+
+                        for (step in 1..steps) {
+                            val frac = step.toFloat() / steps
+                            val mx = startX + (endX - startX) * frac
+                            val my = startY + (endY - startY) * frac
+                            val isLast = step == steps
+                            val delayMs = step * stepDelayMs
+                            mainHandler.postDelayed({
+                                val now = SystemClock.uptimeMillis()
+                                val move = MotionEvent.obtain(downTime, now, MotionEvent.ACTION_MOVE, mx, my, 0)
+                                window.superDispatchTouchEvent(move)
+                                move.recycle()
+                                if (isLast) {
+                                    val up = MotionEvent.obtain(downTime, now + 10L, MotionEvent.ACTION_UP, endX, endY, 0)
+                                    window.superDispatchTouchEvent(up)
+                                    up.recycle()
+                                }
+                            }, delayMs)
+                        }
+                    }
+                    return true
+                }
+
                 override fun exportBackupJson(): JSONObject = viewModel.exportBackupJson()
 
                 override fun getHtmlPageBytes(): ByteArray = RemoteWebHtml.loadBytes(this@MainActivity)

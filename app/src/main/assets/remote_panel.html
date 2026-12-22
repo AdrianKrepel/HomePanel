@@ -29,7 +29,7 @@
   input[type=range]{width:100%;accent-color:#f5a623}
   input[type=password],input[type=text]{width:100%;padding:11px 14px;border-radius:12px;border:1px solid rgba(255,255,255,.18);background:#171920;color:#fff;font-size:16px;outline:none}
   .screen-wrap{position:relative;display:inline-block;max-width:100%;border-radius:16px;overflow:hidden;border:2px solid rgba(255,255,255,.18);background:#000}
-  .screen-wrap img{display:block;max-width:100%;height:auto;cursor:crosshair}
+  .screen-wrap img{display:block;max-width:100%;height:auto;cursor:crosshair;user-select:none;-webkit-user-drag:none;touch-action:none}
   .tap-ripple{position:absolute;width:28px;height:28px;border-radius:50%;border:2px solid #f5a623;background:rgba(245,166,35,.35);transform:translate(-50%,-50%);pointer-events:none;animation:pop .45s ease-out forwards}
   @keyframes pop{from{opacity:1;transform:translate(-50%,-50%) scale(.4)}to{opacity:0;transform:translate(-50%,-50%) scale(1.7)}}
   #login{position:fixed;inset:0;background:rgba(5,6,9,.94);display:flex;align-items:center;justify-content:center;z-index:50;padding:18px}
@@ -76,11 +76,17 @@
 <main id="view-screen" class="hidden">
   <div class="card" style="text-align:center">
     <div class="title">
-      <span>Podgląd tabletu na żywo — kliknij w obraz, aby wysłać dotyk do aplikacji</span>
+      <span>Podgląd tabletu na żywo — kliknij, przeciągnij lub użyj kółka myszy, aby przewijać</span>
       <span id="screen-status" style="color:#39c682;font-size:12px">Aktywny</span>
     </div>
     <div class="screen-wrap" id="screen-wrap">
-      <img id="live-img" alt="Ekran tabletu">
+      <img id="live-img" alt="Ekran tabletu" draggable="false">
+    </div>
+    <div class="nav-remote" style="justify-content:center">
+      <button class="btn" id="scroll-up">▲ W górę</button>
+      <button class="btn" id="scroll-down">▼ W dół</button>
+      <button class="btn" id="swipe-left">◀ W prawo</button>
+      <button class="btn" id="swipe-right">W lewo ▶</button>
     </div>
     <div class="nav-remote" style="justify-content:center">
       <button class="btn" data-tab="HOME">Pulpit</button>
@@ -196,25 +202,85 @@ function refreshScreen(){
   img.onload = ()=>{ document.getElementById('screen-status').textContent='Połączono • kliknij w obraz'; };
 }
 
-async function handleScreenClick(ev){
-  const img = ev.currentTarget;
-  const rect = img.getBoundingClientRect();
-  const x = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-  const y = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
-  const rip = document.createElement('div');
-  rip.className = 'tap-ripple';
-  rip.style.left = (ev.clientX - rect.left)+'px';
-  rip.style.top = (ev.clientY - rect.top)+'px';
-  document.getElementById('screen-wrap').appendChild(rip);
-  setTimeout(()=>rip.remove(), 460);
-  const r = await fetch('/api/tap',{
+async function sendRemoteSwipe(x1, y1, x2, y2, durationMs = 260){
+  const r = await fetch('/api/swipe',{
     method:'POST',
     credentials:'same-origin',
     headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({x,y})
+    body:JSON.stringify({x1, y1, x2, y2, durationMs})
   });
   if(r.status===401){ document.getElementById('login').classList.remove('hidden'); return; }
-  if(r.ok) setTimeout(refreshScreen, 260);
+  if(r.ok) setTimeout(refreshScreen, durationMs + 140);
+}
+
+let pointerStart = null;
+let wheelLock = false;
+
+function imgCoords(ev, img){
+  const rect = img.getBoundingClientRect();
+  return {
+    cx: ev.clientX - rect.left,
+    cy: ev.clientY - rect.top,
+    x: Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width)),
+    y: Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height))
+  };
+}
+
+function showRipple(cx, cy){
+  const rip = document.createElement('div');
+  rip.className = 'tap-ripple';
+  rip.style.left = cx + 'px';
+  rip.style.top = cy + 'px';
+  document.getElementById('screen-wrap').appendChild(rip);
+  setTimeout(()=>rip.remove(), 460);
+}
+
+function handlePointerDown(ev){
+  ev.preventDefault();
+  const img = ev.currentTarget;
+  img.setPointerCapture?.(ev.pointerId);
+  pointerStart = imgCoords(ev, img);
+}
+
+async function handlePointerUp(ev){
+  if(!pointerStart) return;
+  const img = ev.currentTarget;
+  const end = imgCoords(ev, img);
+  const start = pointerStart;
+  pointerStart = null;
+
+  const distPx = Math.hypot(end.cx - start.cx, end.cy - start.cy);
+  if(distPx < 12){
+    showRipple(end.cx, end.cy);
+    const r = await fetch('/api/tap',{
+      method:'POST',
+      credentials:'same-origin',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({x:end.x, y:end.y})
+    });
+    if(r.status===401){ document.getElementById('login').classList.remove('hidden'); return; }
+    if(r.ok) setTimeout(refreshScreen, 260);
+  } else {
+    showRipple(end.cx, end.cy);
+    await sendRemoteSwipe(start.x, start.y, end.x, end.y, 260);
+  }
+}
+
+function handleScreenWheel(ev){
+  ev.preventDefault();
+  if(wheelLock) return;
+  wheelLock = true;
+  setTimeout(()=>{ wheelLock = false; }, 320);
+
+  const img = ev.currentTarget;
+  const c = imgCoords(ev, img);
+  // Kółko w dół (deltaY > 0) = przewiń listę w dół = przeciągnij palec w górę!
+  const x = Math.max(0.15, Math.min(0.85, c.x));
+  if(ev.deltaY > 0){
+    sendRemoteSwipe(x, 0.72, x, 0.32, 240);
+  } else if(ev.deltaY < 0){
+    sendRemoteSwipe(x, 0.32, x, 0.72, 240);
+  }
 }
 
 async function sendAction(payload){
@@ -532,7 +598,15 @@ document.getElementById('login-btn').addEventListener('click', doLogin);
 document.getElementById('pin-input').addEventListener('keydown', e=>{ if(e.key==='Enter') doLogin(); });
 document.getElementById('btn-logout').addEventListener('click', doLogout);
 document.getElementById('btn-sos').addEventListener('click', ()=>{ if(confirm('Na pewno uruchomić ALARM SOS?')) sendAction({type:'sos'}); });
-document.getElementById('live-img').addEventListener('click', handleScreenClick);
+const liveImg = document.getElementById('live-img');
+liveImg.addEventListener('pointerdown', handlePointerDown);
+liveImg.addEventListener('pointerup', handlePointerUp);
+liveImg.addEventListener('pointercancel', ()=>{ pointerStart = null; });
+liveImg.addEventListener('wheel', handleScreenWheel, {passive:false});
+document.getElementById('scroll-down').addEventListener('click', ()=>sendRemoteSwipe(0.55, 0.78, 0.55, 0.25, 280));
+document.getElementById('scroll-up').addEventListener('click', ()=>sendRemoteSwipe(0.55, 0.25, 0.55, 0.78, 280));
+document.getElementById('swipe-right').addEventListener('click', ()=>sendRemoteSwipe(0.82, 0.50, 0.22, 0.50, 260));
+document.getElementById('swipe-left').addEventListener('click', ()=>sendRemoteSwipe(0.22, 0.50, 0.82, 0.50, 260));
 document.getElementById('backup-file').addEventListener('change', e=>{ if(e.target.files[0]) importBackup(e.target.files[0]); e.target.value=''; });
 document.querySelectorAll('header [data-view]').forEach(b=>b.addEventListener('click',()=>switchView(b.dataset.view)));
 document.querySelectorAll('header [data-act]').forEach(b=>b.addEventListener('click',()=>sendAction({type:b.dataset.act})));

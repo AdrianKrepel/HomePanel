@@ -53,6 +53,7 @@ class RemoteWebServer(
         fun onAction(json: JSONObject): String
         fun captureScreenJpeg(): ByteArray?
         fun dispatchRemoteTap(normX: Float, normY: Float): Boolean
+        fun dispatchRemoteSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long): Boolean
         fun exportBackupJson(): JSONObject
         fun importBackupJson(json: JSONObject): String
         fun getHtmlPageBytes(): ByteArray
@@ -203,6 +204,21 @@ class RemoteWebServer(
                             writeJson(output, 200, "OK", JSONObject().put("ok", ok))
                         } else {
                             writeJson(output, 400, "Bad Request", JSONObject().put("error", "Nieprawidłowe x/y"))
+                        }
+                    }
+
+                    method == "POST" && path == "/api/swipe" -> {
+                        val req = runCatching { JSONObject(body) }.getOrNull()
+                        val x1 = req?.optDouble("x1", -1.0)?.toFloat() ?: -1f
+                        val y1 = req?.optDouble("y1", -1.0)?.toFloat() ?: -1f
+                        val x2 = req?.optDouble("x2", -1.0)?.toFloat() ?: -1f
+                        val y2 = req?.optDouble("y2", -1.0)?.toFloat() ?: -1f
+                        val dur = req?.optLong("durationMs", 280L)?.coerceIn(80L, 1200L) ?: 280L
+                        if (x1 in 0f..1f && y1 in 0f..1f && x2 in 0f..1f && y2 in 0f..1f) {
+                            val ok = provider.dispatchRemoteSwipe(x1, y1, x2, y2, dur)
+                            writeJson(output, 200, "OK", JSONObject().put("ok", ok))
+                        } else {
+                            writeJson(output, 400, "Bad Request", JSONObject().put("error", "Nieprawidłowe współrzędne swipe"))
                         }
                     }
 
